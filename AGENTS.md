@@ -1,5 +1,15 @@
 # AGENTS.md — working in the `vroid-studio-mcp` repository
 
+<!-- BEGIN MANAGED WORKSPACE BLOCK v1 -->
+
+## Unified workspace control plane
+
+- This block and the `.devin` shims are generated from `E:\Developer\.devin`: change the canon there and regenerate, never the copies. This project's own instructions own its architecture and workflow.
+- Never commit, print or casually read secrets, dotenv files, private keys, machine-local MCP files or token-bearing KitWright URLs.
+- Get explicit approval before destructive filesystem or git operations, cloud/email/DNS mutations, purchases or publishing. Never claim verification you did not perform.
+
+<!-- END MANAGED WORKSPACE BLOCK -->
+
 Entry point for developers and AI agents working on this repository.
 
 ## What this is
