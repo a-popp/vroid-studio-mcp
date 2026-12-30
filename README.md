@@ -1,13 +1,17 @@
 # vroid-studio-mcp
 
-[English](README.md) | [Русский](README.ru.md)
-
 ![vroid-studio-mcp promo](docs/media/promo.gif)
 
 `vroid-studio-mcp` is an adapter between **VRoid Studio 2.14.0** and AI agents. It lets an MCP client
 (Claude Desktop, OpenCode, …) create and edit characters in the real editor: pick presets, move
 sliders, change colors, frame the camera, inspect the result, and save — all under the agent's
 control, while you keep working in VRoid Studio as usual.
+
+This repository is a security-hardened fork of
+[`brainrom/vroid-studio-mcp`](https://github.com/brainrom/vroid-studio-mcp). The fork preserves the
+upstream editor-automation surface while changing the local transport default to authenticated,
+loopback-only operation. See [SECURITY.md](SECURITY.md) and the migration notes in
+[docs/external-api.md](docs/external-api.md) before updating existing clients.
 
 ## Features
 
@@ -23,6 +27,8 @@ control, while you keep working in VRoid Studio as usual.
   presets are told apart by meaning rather than an internal id.
 - **Corrected English labels** — the editor's English translation gives different sliders the same
   name; the plugin fixes these in the interface.
+- **Secure-by-default local control** — loopback-only listeners, a generated machine-local bearer
+  credential, browser Origin/CORS rejection, Host validation, and request/connection limits.
 
 ## How it works
 
@@ -58,8 +64,10 @@ control, while you keep working in VRoid Studio as usual.
    ```
    <VRoidStudio>/BepInEx/config/BepInEx.cfg
    ```
-5. Start VRoid Studio. The plugin is now serving an MCP endpoint at
-   `http://127.0.0.1:17891/mcp`.
+5. Start VRoid Studio. The plugin is now serving an authenticated MCP endpoint at
+   `http://127.0.0.1:17891/mcp`. On first run it creates a machine-local bearer credential in
+   `BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`. Do not copy that value into chat,
+   logs, screenshots, or committed files.
 
 ### What's in the release
 
@@ -71,16 +79,38 @@ BepInEx/plugins/VroidStudioMcp.dll   the plugin
 BepInEx/config/BepInEx.cfg      BepInEx config with logging turned off
 i18n/                           corrected English labels
 labels/                         readable preset names
-README.md  README.ru.md  LICENSE
+README.md  SECURITY.md  LICENSE
 ```
 
 ## Getting started
 
-Point your MCP client at the local endpoint. For example:
+Point your MCP client at the local endpoint and configure it to send the machine-local bearer
+credential as an `Authorization` header. The exact client syntax varies; for Devin CLI this repository
+includes an explicit helper that writes only ignored project-local configuration and never prints the
+credential:
+
+```powershell
+python tools/local_setup.py --game-dir "C:\Program Files (x86)\Steam\steamapps\common\VRoid Studio" --write-devin-config .
+```
+
+The resulting ignored `.devin/mcp_config.local.json` has this shape (the real value is intentionally
+not shown here):
 
 ```json
-{ "mcpServers": { "vroid-studio-mcp": { "url": "http://127.0.0.1:17891/mcp", "type": "http" } } }
+{
+  "mcpServers": {
+    "vroid-studio-mcp": {
+      "url": "http://127.0.0.1:17891/mcp",
+      "transport": "http",
+      "headers": { "Authorization": "Bearer <machine-local-token>" }
+    }
+  }
+}
 ```
+
+For other MCP clients, use the same URL and static bearer header in whatever local secret mechanism
+that client provides. If a client cannot send headers, it cannot use the hardened default
+configuration; do not disable authentication merely to accommodate a client on an untrusted machine.
 
 Then just ask the agent for what you want, for instance: *"Create a female character, give her a
 short bob and green eyes, then save it to my Documents."* The agent inspects the current sections,
@@ -94,9 +124,18 @@ are sensible; the ones you might care about:
 | Setting | Default | What it does |
 |---|---|---|
 | `enabled` | `true` | turn the control server on/off |
+| `require_auth` | `true` | require the machine-local bearer credential on MCP and TCP |
+| `allowed_origins` | `[]` | exact browser origins allowed by CORS; empty means no browser access |
+| `max_request_body_bytes` | `1048576` | maximum MCP JSON body size |
+| `max_tcp_line_chars` | `65536` | maximum raw-protocol line length |
+| `max_http_connections` | `32` | concurrent MCP connection limit |
+| `max_tcp_connections` | `16` | concurrent raw-protocol connection limit |
 | `msaa_samples` | `4` | smooths the preview (applied on restart) |
 | `render_scale` | `2` | renders the preview at higher resolution for a crisper image |
 | `aniso_filtering` | `true` | sharper textures at an angle |
+
+`auth_token` is generated automatically when absent. Treat it as a machine-local secret. Both listener
+addresses must remain loopback; non-loopback values are refused.
 
 If the preview feels slow, set `render_scale` to `1`.
 
@@ -108,6 +147,7 @@ account icon and look for the **Programmatic Control (MCP)** section at the top.
 - [docs/internal-api.md](docs/internal-api.md) — the reverse-engineered internal API of VRoid Studio.
 - [docs/external-api.md](docs/external-api.md) — the control surface exposed to clients (MCP).
 - [docs/architecture.md](docs/architecture.md) — how the plugin is built and how to extend it.
+- [SECURITY.md](SECURITY.md) — security posture, credential handling, and reporting.
 - [docs/quirks.md](docs/quirks.md) — engine behaviours that are easy to get wrong.
 - [docs/macos.md](docs/macos.md) — macOS status.
 - [AGENTS.md](AGENTS.md) — build/test workflow and conventions.

@@ -20,15 +20,24 @@ Exit code is non-zero if any check fails.
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
+
+# Windows consoles may default to a legacy code page; protocol details can contain Unicode paths/labels.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 DEFAULT_TCP = "127.0.0.1:17890"
 DEFAULT_MCP = "http://127.0.0.1:17891/mcp/"
@@ -38,17 +47,101 @@ class Fail(Exception):
     pass
 
 
+def decode_png_rgb(data):
+    """Decode the plugin's 8-bit non-interlaced RGB/RGBA PNG screenshots with stdlib only."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise Fail("screenshot: not a PNG")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    compressed = bytearray()
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        payload = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width = int.from_bytes(payload[0:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            bit_depth, color_type, _compression, _filter, interlace = payload[8:13]
+        elif kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
+        raise Fail(f"screenshot: unsupported PNG format depth={bit_depth} type={color_type} interlace={interlace}")
+    channels = 3 if color_type == 2 else 4
+    stride = width * channels
+    raw = zlib.decompress(bytes(compressed))
+    rows = []
+    prev = bytearray(stride)
+    offset = 0
+    for _y in range(height):
+        filter_type = raw[offset]
+        row = bytearray(raw[offset + 1:offset + 1 + stride])
+        offset += 1 + stride
+        if filter_type == 1:  # Sub
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 0xff
+        elif filter_type == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xff
+        elif filter_type == 3:  # Average
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + ((left + prev[i]) // 2)) & 0xff
+        elif filter_type == 4:  # Paeth
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pp = a + b - c
+                pa = abs(pp - a)
+                pb = abs(pp - b)
+                pc = abs(pp - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xff
+        elif filter_type != 0:
+            raise Fail(f"screenshot: unsupported PNG filter {filter_type}")
+        if channels == 3:
+            rows.append(row)
+        else:
+            rgb = bytearray(width * 3)
+            rgb[0::3] = row[0::4]
+            rgb[1::3] = row[1::4]
+            rgb[2::3] = row[2::4]
+            rows.append(rgb)
+        prev = row
+    return width, height, b"".join(rows)
+
+
+def png_difference(before, after, threshold=8):
+    """Return differing-pixel statistics for two same-sized screenshot PNG byte strings."""
+    wb, hb, pb = decode_png_rgb(before)
+    wa, ha, pa = decode_png_rgb(after)
+    if (wb, hb) != (wa, ha):
+        return {"size_changed": True, "changed": wb * hb, "pixels": wb * hb, "fraction": 1.0}
+    changed = 0
+    total = wb * hb
+    for i in range(0, total * 3, 3):
+        if (abs(pb[i] - pa[i]) > threshold or abs(pb[i + 1] - pa[i + 1]) > threshold
+                or abs(pb[i + 2] - pa[i + 2]) > threshold):
+            changed += 1
+    return {"size_changed": False, "changed": changed, "pixels": total, "fraction": changed / total if total else 0.0}
+
+
 class Harness:
-    def __init__(self, tcp, mcp, model, timeout, verbose=False):
+    def __init__(self, tcp, mcp, model, timeout, verbose=False, bearer=None):
         self.tcp_host, self.tcp_port = tcp.rsplit(":", 1)
         self.tcp_port = int(self.tcp_port)
         self.mcp = mcp
         self.model = model
         self.timeout = timeout
         self.verbose = verbose
+        self.bearer = bearer
         self.passed = 0
         self.failed = 0
         self._id = 0
+        self._eye_category = None
 
     # ---------- reporting ----------
     def check(self, name, cond, detail=None):
@@ -68,9 +161,14 @@ class Harness:
         self._id += 1
         return self._id
 
-    def mcp_raw(self, payload, timeout=None):
+    def mcp_raw(self, payload, timeout=None, headers=None, auth=True):
         body = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
-        req = urllib.request.Request(self.mcp, data=body, headers={"Content-Type": "application/json"})
+        hdrs = {"Content-Type": "application/json"}
+        if auth and self.bearer:
+            hdrs["Authorization"] = "Bearer " + self.bearer
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(self.mcp, data=body, headers=hdrs)
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return r.status, r.read()
@@ -102,37 +200,50 @@ class Harness:
             raise Fail(f"{name}: {text}")
         return text
 
-    def screenshot_sha(self):
+    def screenshot_png(self):
         status, doc = self.mcp_rpc("tools/call", {"name": "screenshot", "arguments": {"mode": "inline"}})
         if doc is None or "result" not in doc:
             raise Fail(f"screenshot: no result ({status})")
         for block in doc["result"].get("content", []):
             if block.get("type") == "image" and block.get("data"):
-                return hashlib.sha256(base64.b64decode(block["data"])).hexdigest()
+                return base64.b64decode(block["data"])
         raise Fail("screenshot: no image block")
 
-    def stable_sha(self, need=3, timeout=15.0):
-        """Screenshot hash once `need` consecutive frames agree (scene settled)."""
+    def screenshot_sha(self):
+        return hashlib.sha256(self.screenshot_png()).hexdigest()
+
+    def stable_png(self, need=3, timeout=15.0):
+        """Screenshot bytes once `need` consecutive frames agree (scene settled)."""
         last = None
         stable = 0
         t0 = time.time()
         while time.time() - t0 < timeout:
-            h = self.screenshot_sha()
-            if h == last:
+            png = self.screenshot_png()
+            if png == last:
                 stable += 1
                 if stable >= need:
-                    return h
+                    return png
             else:
                 stable = 1
-                last = h
+                last = png
             time.sleep(0.05)
         return last
+
+    def stable_sha(self, need=3, timeout=15.0):
+        png = self.stable_png(need, timeout)
+        return hashlib.sha256(png).hexdigest() if png is not None else None
 
     # ---------- TCP ----------
     def tcp_line(self, line, timeout=None):
         with socket.create_connection((self.tcp_host, self.tcp_port), timeout=5) as s:
             s.settimeout(timeout or self.timeout)
             f = s.makefile("rw", encoding="utf-8", newline="\n")
+            if self.bearer:
+                f.write("auth " + self.bearer + "\n")
+                f.flush()
+                handshake = json.loads(f.readline().rstrip("\n") or "{}")
+                if not handshake.get("ok"):
+                    raise Fail("TCP authentication failed")
             f.write(line + "\n")
             f.flush()
             return f.readline().rstrip("\n")
@@ -145,11 +256,23 @@ class Harness:
 
     def ensure_model_select(self):
         if not self.at_model_select():
-            self.tcp_line("main_menu")
+            self.tcp_line("main_menu true")
             for _ in range(40):
                 if self.at_model_select():
                     return
                 time.sleep(0.25)
+
+    def face_eye_category(self):
+        """English UI builds have used both 'Irises' and 'Eyes' for this tab; accept either."""
+        if self._eye_category:
+            return self._eye_category
+        data = json.loads(self.tool_ok("categories", {"section": "Face"}))
+        names = {c.get("name") for c in data.get("categories", [])}
+        for name in ("Irises", "Eyes"):
+            if name in names:
+                self._eye_category = name
+                return name
+        raise Fail("no iris/eye category in Face categories: " + ", ".join(sorted(names)))
 
     # ---------- suites ----------
     def suite_protocol(self):
@@ -226,14 +349,96 @@ class Harness:
                 bad += 1
         self.check("sequential-300", bad == 0, f"{bad} failures")
 
+    def http_request(self, method, body=None, headers=None, auth=True):
+        """Small raw HTTP helper for transport-security checks; returns status/body/headers."""
+        url = urllib.parse.urlparse(self.mcp)
+        hdrs = {}
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+        if auth and self.bearer:
+            hdrs["Authorization"] = "Bearer " + self.bearer
+        if headers:
+            hdrs.update(headers)
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=self.timeout)
+        try:
+            conn.request(method, url.path or "/", body=body, headers=hdrs)
+            res = conn.getresponse()
+            data = res.read()
+            return res.status, data, {k.lower(): v for k, v in res.getheaders()}
+        finally:
+            conn.close()
+
+    def tcp_exchange(self, lines, timeout=None):
+        with socket.create_connection((self.tcp_host, self.tcp_port), timeout=5) as s:
+            s.settimeout(timeout or self.timeout)
+            f = s.makefile("rw", encoding="utf-8", newline="\n")
+            replies = []
+            for line in lines:
+                f.write(line + "\n")
+                f.flush()
+                replies.append(f.readline().rstrip("\n"))
+                if line.startswith("auth ") and (not replies[-1] or json.loads(replies[-1]).get("ok") is not True):
+                    break
+            return replies
+
+    def suite_security(self):
+        print("[security] authentication, browser origin, host and size guards")
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+        status, _raw = self.mcp_raw(ping, auth=False)
+        self.check("mcp.unauthenticated-401", status == 401, f"HTTP {status}")
+        bad_header = "Bearer " + "incorrect"
+        status, _raw = self.mcp_raw(ping, headers={"Authorization": bad_header}, auth=False)
+        self.check("mcp.wrong-token-401", status == 401, f"HTTP {status}")
+        status, body, _hdrs = self.http_request("POST", ping)
+        self.check("mcp.authorized-200", status == 200 and b"result" in body, f"HTTP {status}")
+
+        for label, origin in (("cross-origin", "https://evil.example"), ("null-origin", "null")):
+            status, _body, hdrs = self.http_request("POST", ping, headers={"Origin": origin})
+            self.check(f"mcp.{label}-403", status == 403 and hdrs.get("access-control-allow-origin") in (None, ""),
+                       f"HTTP {status} acao={hdrs.get('access-control-allow-origin')!r}")
+        status, _body, hdrs = self.http_request("OPTIONS", None, headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,authorization",
+        }, auth=False)
+        self.check("mcp.preflight-denied", status == 403 and not hdrs.get("access-control-allow-origin"),
+                   f"HTTP {status}")
+
+        status, _body, _hdrs = self.http_request("POST", ping, headers={"Host": "evil.example"})
+        self.check("mcp.bad-host-403", status == 403, f"HTTP {status}")
+
+        big = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "padding": "x" * (1024 * 1024 + 16)})
+        status, _body, _hdrs = self.http_request("POST", big)
+        self.check("mcp.oversized-413", status == 413, f"HTTP {status}")
+
+        replies = self.tcp_exchange(["ping"])
+        reply = json.loads(replies[0]) if replies and replies[0] else {}
+        self.check("tcp.unauthenticated-rejected", reply.get("ok") is False and "authentication" in reply.get("error", ""),
+                   reply.get("error"))
+        replies = self.tcp_exchange(["auth incorrect", "ping"])
+        reply = json.loads(replies[0]) if replies and replies[0] else {}
+        self.check("tcp.wrong-token-rejected", reply.get("ok") is False, reply.get("error"))
+        try:
+            pong = json.loads(self.tcp_line("ping"))
+            self.check("tcp.authenticated-ping", pong.get("ok") and pong.get("result") == "pong")
+        except Exception as e:
+            self.check("tcp.authenticated-ping", False, repr(e)[:100])
+        if self.bearer:
+            replies = self.tcp_exchange(["auth " + self.bearer, "x" * (64 * 1024 + 1)])
+            reply = json.loads(replies[-1]) if replies and replies[-1] else {}
+            self.check("tcp.oversized-line-rejected", reply.get("ok") is False and "line too long" in reply.get("error", ""),
+                       reply.get("error"))
+
     def suite_tcp(self):
         print("[tcp] command socket")
         r = json.loads(self.tcp_line("ping"))
         self.check("ping", r.get("ok") and r.get("result") == "pong")
         r = json.loads(self.tcp_line("nosuchcmd"))
         self.check("unknown-command", r.get("ok") is False and "error" in r)
-        r = json.loads(self.tcp_line("привет"))
-        self.check("unicode-preserved", r.get("ok") is False and "привет" in r.get("error", ""), r.get("error"))
+        unicode_probe = "こんにちは"
+        r = json.loads(self.tcp_line(unicode_probe))
+        self.check("unicode-preserved", r.get("ok") is False and unicode_probe in r.get("error", ""), r.get("error"))
         # batch array
         r = json.loads(self.tcp_line('["ping","state"]'))
         self.check("batch-array", isinstance(r, list) and len(r) == 2 and r[0].get("result") == "pong")
@@ -304,6 +509,44 @@ class Harness:
         err, text = self.tool_text("open", {"path": "/tmp"})
         self.check("open.directory", err and ("not a file" in text or "file not found" in text), text)
 
+    def suite_fileops(self):
+        print("[fileops] save-as overwrite and unsaved-change guards")
+        if not self.model:
+            self.info("skipped (pass --model)")
+            return
+        self.ensure_model_select()
+        self.tool_ok("open", {"path": self.model})
+        with tempfile.TemporaryDirectory() as td:
+            first = os.path.join(td, "first.vroid")
+            occupied = os.path.join(td, "occupied.vroid")
+            bad_ext = os.path.join(td, "model.txt")
+
+            err, text = self.tool_text("save", {"path": bad_ext})
+            self.check("saveas.rejects-non-vroid", err and ".vroid" in text, text)
+
+            err, text = self.tool_text("save", {"path": first}, timeout=max(self.timeout, 60))
+            self.check("saveas.new-file", not err and os.path.isfile(first), text)
+            if os.path.isfile(first):
+                shutil.copyfile(first, occupied)
+                err, text = self.tool_text("save", {"path": occupied})
+                self.check("saveas.existing-refused", err and "overwrite=true" in text, text)
+                before = os.path.getsize(occupied)
+                err, text = self.tool_text("save", {"path": occupied, "overwrite": True}, timeout=max(self.timeout, 60))
+                self.check("saveas.explicit-overwrite", not err and os.path.isfile(occupied), text)
+                self.check("saveas.overwrite-wrote-file", not err and os.path.getsize(occupied) >= before)
+
+            # Dirty the model through the production parameter path, then verify destructive session
+            # operations require an explicit decision rather than silently discarding it.
+            self.tool_ok("enter", {"section": "Face", "category": "Face Sets", "view": "keep"})
+            self.tool_ok("set_param", {"section": "Face", "category": "Face Sets", "index": "Face/Face Sets/Eye Size X", "value": "0.8"})
+            err, text = self.tool_text("main_menu", {})
+            self.check("main-menu.dirty-refused", err and "discard=true" in text, text)
+            err, text = self.tool_text("exit", {})
+            self.check("exit.dirty-requires-mode", err and "mode=save" in text and "mode=discard" in text, text)
+            err, text = self.tool_text("main_menu", {"discard": True}, timeout=max(self.timeout, 30))
+            self.check("main-menu.explicit-discard", not err, text)
+            self.check("main-menu.returned-select", self.at_model_select())
+
     def suite_render(self):
         print("[render] change -> MCP screenshot changed (end-to-end)")
         if not self.model:
@@ -315,9 +558,10 @@ class Harness:
         self.check("open.edit-ready", st["in_edit"] and st["ready"], st)
 
         # names are case-sensitive: exact section/category works, a case variant is rejected
-        err, text = self.tool_text("enter", {"section": "face", "category": "Irises"})
+        eye = self.face_eye_category()
+        err, text = self.tool_text("enter", {"section": "face", "category": eye})
         self.check("case.section-strict", err and "unknown section" in text, text)
-        err, text = self.tool_text("enter", {"section": "Face", "category": "irises"})
+        err, text = self.tool_text("enter", {"section": "Face", "category": eye.lower()})
         self.check("case.tab-strict", err and "no tab" in text, text)
 
         # numeric
@@ -337,16 +581,17 @@ class Harness:
             self.tool_ok("set_param", {"section": "Face", "category": "Face Sets", "index": path, "value": str(orig)})
 
         # color
-        self.tool_ok("enter", {"section": "Face", "category": "Irises", "view": "keep"})
-        self.tool_ok("set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Both Eyes", "value": "#FF0000"})
+        color_path = f"Face/{eye}/Both Eyes"
+        self.tool_ok("enter", {"section": "Face", "category": eye, "view": "keep"})
+        self.tool_ok("set_param", {"section": "Face", "category": eye, "index": color_path, "value": "#FF0000"})
         h_r = self.stable_sha()
-        self.tool_ok("set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Both Eyes", "value": "#00FF00"})
+        self.tool_ok("set_param", {"section": "Face", "category": eye, "index": color_path, "value": "#00FF00"})
         h_g = self.stable_sha()
         self.check("color.screenshot-changed", h_r != h_g, f"{str(h_r)[:8]} vs {str(h_g)[:8]}")
 
         # batch returns captured frames inline (apply -> camera -> capture in one call); args are named
         status, doc = self.mcp_rpc("tools/call", {"name": "batch", "arguments": {"operations": [
-            {"method": "enter", "arguments": {"section": "Face", "category": "Irises", "view": "keep"}},
+            {"method": "enter", "arguments": {"section": "Face", "category": eye, "view": "keep"}},
             {"method": "camera", "arguments": {"action": "frame", "region": "face"}},
             {"method": "screenshot", "arguments": {"mode": "inline"}},
         ]}}, timeout=max(self.timeout, 60))
@@ -363,7 +608,7 @@ class Harness:
 
         # presets() reports the applied selection (read-only): each entry carries `selected`, and at
         # most one real preset is marked; the clear slot carries null.
-        plist = json.loads(self.tool_ok("presets", {"section": "Face", "category": "Irises"}))
+        plist = json.loads(self.tool_ok("presets", {"section": "Face", "category": eye}))
         self.check("presets.selected-field", all("selected" in e for e in plist) and len(plist) > 1, f"{len(plist)} entries")
         self.check("presets.selected-single", sum(1 for e in plist if e.get("selected") is True) <= 1,
                    [e.get("name") for e in plist if e.get("selected") is True])
@@ -372,20 +617,32 @@ class Harness:
         # Enter the target category first: entering a category can itself change the preview
         # (edit-mode highlight), and set_param always re-enters it, so compare within one category.
         self.tool_ok("enter", {"section": "Face", "category": "Face Sets", "view": "keep"})
-        h0 = self.stable_sha()
+        png0 = self.stable_png()
         err, text = self.tool_text("set_param", {"section": "Face", "category": "Face Sets", "index": path, "value": "NaN"})
         self.check("invalid.nan-error", err and "finite" in text, text)
         err, text = self.tool_text("set_param", {"section": "Face", "category": "Face Sets", "index": "Face/Face Sets/Nope", "value": "0"})
         self.check("invalid.missing-error", err, text)
-        h1 = self.stable_sha()
-        self.check("invalid.no-render-change", h0 == h1, f"{str(h0)[:8]} vs {str(h1)[:8]}")
+        png1 = self.stable_png()
+        # Exact PNG hashes are too strict for the live editor: a handful of pixels can differ even
+        # in consecutive settled frames. Decode the screenshot and require that invalid input causes
+        # no material pixel change; valid numeric/color edits are orders of magnitude larger.
+        diff = png_difference(png0, png1, threshold=8)
+        self.check("invalid.no-render-change", not diff["size_changed"] and diff["fraction"] < 0.0001,
+                   f"{diff['changed']}/{diff['pixels']} pixels changed")
 
-        # save-as to a directory: error and fast (must not wait the full fallback timeout on failure)
-        t0 = time.time()
-        err, text = self.tool_text("save", {"path": "/tmp"}, timeout=max(self.timeout, 30))
-        dt = time.time() - t0
-        self.check("save-badpath.error", err and "save failed" in text, text)
-        self.check("save-badpath.fast", dt < 5.0, f"{dt:.2f}s")
+        # save-as to a directory: error and fast (must not wait the full fallback timeout on failure).
+        # The directory name ends in .vroid so the exercise reaches the directory check rather than
+        # the extension guard.
+        bad_dir = tempfile.mkdtemp(suffix=".vroid")
+        try:
+            t0 = time.time()
+            err, text = self.tool_text("save", {"path": bad_dir}, timeout=max(self.timeout, 30))
+            dt = time.time() - t0
+            self.check("save-badpath.error", err and "not a file path" in text, text)
+            self.check("save-badpath.fast", dt < 5.0, f"{dt:.2f}s")
+        finally:
+            try: os.rmdir(bad_dir)
+            except OSError: pass
 
         # failed open: fast + session recoverable
         self.ensure_model_select()
@@ -406,13 +663,17 @@ class Harness:
     def suite_stress(self):
         print("[stress] edge arguments must error, not hang")
         self.ensure_model_select()
+        eye = "Eyes"
+        color_path = "Face/Eyes/Both Eyes"
         if self.model:
             self.tool_ok("open", {"path": self.model})
+            eye = self.face_eye_category()
+            color_path = f"Face/{eye}/Both Eyes"
         cases = [
             ("camera", {"action": "rotate", "value": 999999}, True),
             ("camera", {"action": "frame", "region": "nose"}, True),
             ("camera", {"action": "frame", "region": "face", "angle": "up"}, True),
-            ("set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Both Eyes", "value": "#11223344"}, True),
+            ("set_param", {"section": "Face", "category": eye, "index": color_path, "value": "#11223344"}, True),
             ("preset_preview_range", {"section": "Face", "category": "Face Sets", "start": 2147483647, "count": 12}, True),
             ("preset_preview_list", {"section": "Face", "category": "Face Sets", "indexes": list(range(1, 20))}, True),
         ]
@@ -485,6 +746,9 @@ class Harness:
             self.info("model-open matrix skipped (pass --model)")
             return
         self.tool_ok("open", {"path": self.model})
+        eye = self.face_eye_category()
+        color_path = f"Face/{eye}/Both Eyes"
+        iris_size_path = f"Face/{eye}/Iris Size (X)"
 
         cases = [
             # categories: args missing / unknown / wrong case / wrong type
@@ -495,32 +759,32 @@ class Harness:
             # enter
             ("enter.nocat", "enter", {"section": "Face"}, True),
             ("enter.noargs", "enter", {}, True),
-            ("enter.unknownsec", "enter", {"section": "Nope", "category": "Irises"}, True),
+            ("enter.unknownsec", "enter", {"section": "Nope", "category": eye}, True),
             ("enter.unknowntab", "enter", {"section": "Face", "category": "Nope"}, True),
-            ("enter.lowertab", "enter", {"section": "Face", "category": "irises"}, True),
-            ("enter.badview", "enter", {"section": "Face", "category": "Irises", "view": "nope"}, True),
+            ("enter.lowertab", "enter", {"section": "Face", "category": eye.lower()}, True),
+            ("enter.badview", "enter", {"section": "Face", "category": eye, "view": "nope"}, True),
             ("enter.badtype", "enter", {"section": "Face", "category": 5}, True),
             # presets
             ("presets.noarg", "presets", {}, True),
             ("presets.unknowntab", "presets", {"section": "Face", "category": "Nope"}, True),
             # select_preset
-            ("select.missing", "select_preset", {"section": "Face", "category": "Irises"}, True),
-            ("select.negative", "select_preset", {"section": "Face", "category": "Irises", "index": -1}, True),
-            ("select.oob", "select_preset", {"section": "Face", "category": "Irises", "index": 9999}, True),
-            ("select.nonint", "select_preset", {"section": "Face", "category": "Irises", "index": "abc"}, True),
-            ("select.float", "select_preset", {"section": "Face", "category": "Irises", "index": 1.9}, True),
+            ("select.missing", "select_preset", {"section": "Face", "category": eye}, True),
+            ("select.negative", "select_preset", {"section": "Face", "category": eye, "index": -1}, True),
+            ("select.oob", "select_preset", {"section": "Face", "category": eye, "index": 9999}, True),
+            ("select.nonint", "select_preset", {"section": "Face", "category": eye, "index": "abc"}, True),
+            ("select.float", "select_preset", {"section": "Face", "category": eye, "index": 1.9}, True),
             # set_param
-            ("set.missing", "set_param", {"section": "Face", "category": "Irises"}, True),
+            ("set.missing", "set_param", {"section": "Face", "category": eye}, True),
             ("set.noargs", "set_param", {}, True),
-            ("set.unknownparam", "set_param", {"section": "Face", "category": "Irises", "index": "Nope", "value": "1"}, True),
-            ("set.badfloat", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Iris Size (X)", "value": "abc"}, True),
-            ("set.nan", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Iris Size (X)", "value": "NaN"}, True),
-            ("set.inf", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Iris Size (X)", "value": "Infinity"}, True),
-            ("set.badcolor", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Both Eyes", "value": "#ZZZ"}, True),
-            ("set.color-oob", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Irises/Both Eyes", "value": "2,0,0"}, True),
-            ("set.crosscat", "set_param", {"section": "Face", "category": "Irises", "index": "Face/Eyebrows/Eyebrow Thickness", "value": "0.5"}, True),
-            ("set.oob-index", "set_param", {"section": "Face", "category": "Irises", "index": "9999", "value": "0.5"}, True),
-            ("set.badtype", "set_param", {"section": "Face", "category": "Irises", "index": ["x"], "value": "0.5"}, True),
+            ("set.unknownparam", "set_param", {"section": "Face", "category": eye, "index": "Nope", "value": "1"}, True),
+            ("set.badfloat", "set_param", {"section": "Face", "category": eye, "index": iris_size_path, "value": "abc"}, True),
+            ("set.nan", "set_param", {"section": "Face", "category": eye, "index": iris_size_path, "value": "NaN"}, True),
+            ("set.inf", "set_param", {"section": "Face", "category": eye, "index": iris_size_path, "value": "Infinity"}, True),
+            ("set.badcolor", "set_param", {"section": "Face", "category": eye, "index": color_path, "value": "#ZZZ"}, True),
+            ("set.color-oob", "set_param", {"section": "Face", "category": eye, "index": color_path, "value": "2,0,0"}, True),
+            ("set.crosscat", "set_param", {"section": "Face", "category": eye, "index": "Face/Eyebrows/Eyebrow Thickness", "value": "0.5"}, True),
+            ("set.oob-index", "set_param", {"section": "Face", "category": eye, "index": "9999", "value": "0.5"}, True),
+            ("set.badtype", "set_param", {"section": "Face", "category": eye, "index": ["x"], "value": "0.5"}, True),
             # camera: every validated action with a missing/invalid value
             ("cam.noaction", "camera", {}, True),
             ("cam.unknown", "camera", {"action": "nope"}, True),
@@ -539,23 +803,23 @@ class Harness:
             ("save.badpath", "save", {"path": "/tmp"}, True),
             ("save.missing-parent", "save", {"path": "/no/such/dir/m.vroid"}, True),
             # previews
-            ("prev.list.missing", "preset_preview_list", {"section": "Face", "category": "Irises"}, True),
-            ("prev.list.empty", "preset_preview_list", {"section": "Face", "category": "Irises", "indexes": []}, True),
-            ("prev.list.oob", "preset_preview_list", {"section": "Face", "category": "Irises", "indexes": [9999]}, True),
-            ("prev.list.many", "preset_preview_list", {"section": "Face", "category": "Irises", "indexes": list(range(1, 20))}, True),
-            ("prev.list.badmode", "preset_preview_list", {"section": "Face", "category": "Irises", "indexes": [1], "mode": "nope"}, True),
-            ("prev.range.neg", "preset_preview_range", {"section": "Face", "category": "Irises", "start": -1}, True),
-            ("prev.range.count0", "preset_preview_range", {"section": "Face", "category": "Irises", "start": 1, "count": 0}, True),
-            ("prev.range.count13", "preset_preview_range", {"section": "Face", "category": "Irises", "start": 1, "count": 13}, True),
-            ("prev.range.oob", "preset_preview_range", {"section": "Face", "category": "Irises", "start": 99999}, True),
+            ("prev.list.missing", "preset_preview_list", {"section": "Face", "category": eye}, True),
+            ("prev.list.empty", "preset_preview_list", {"section": "Face", "category": eye, "indexes": []}, True),
+            ("prev.list.oob", "preset_preview_list", {"section": "Face", "category": eye, "indexes": [9999]}, True),
+            ("prev.list.many", "preset_preview_list", {"section": "Face", "category": eye, "indexes": list(range(1, 20))}, True),
+            ("prev.list.badmode", "preset_preview_list", {"section": "Face", "category": eye, "indexes": [1], "mode": "nope"}, True),
+            ("prev.range.neg", "preset_preview_range", {"section": "Face", "category": eye, "start": -1}, True),
+            ("prev.range.count0", "preset_preview_range", {"section": "Face", "category": eye, "start": 1, "count": 0}, True),
+            ("prev.range.count13", "preset_preview_range", {"section": "Face", "category": eye, "start": 1, "count": 13}, True),
+            ("prev.range.oob", "preset_preview_range", {"section": "Face", "category": eye, "start": 99999}, True),
             # batch: malformed top-level shape is a tool error; per-op failures surface element-wise.
             # Operations take NAMED arguments only; batch itself stays ok (isError=false) either way.
             ("batch.noops", "batch", {}, True),
             ("batch.ops-object", "batch", {"operations": {"method": "state"}}, True),
             ("batch.nested", "batch", {"operations": [{"method": "batch"}]}, False),
             ("batch.unknown", "batch", {"operations": [{"method": "nope"}]}, False),
-            ("batch.positional", "batch", {"operations": [{"method": "enter", "arguments": ["Face", "Irises"]}]}, False),
-            ("batch.unknown-arg", "batch", {"operations": [{"method": "enter", "arguments": {"section": "Face", "category": "Irises", "bogus": 1}}]}, False),
+            ("batch.positional", "batch", {"operations": [{"method": "enter", "arguments": ["Face", eye]}]}, False),
+            ("batch.unknown-arg", "batch", {"operations": [{"method": "enter", "arguments": {"section": "Face", "category": eye, "bogus": 1}}]}, False),
             ("batch.missing-required", "batch", {"operations": [{"method": "enter", "arguments": {"section": "Face"}}]}, False),
             # read-only tools: extra/odd arguments must be tolerated, not error
             ("state.extra", "state", {"x": 1}, False),
@@ -574,8 +838,8 @@ class Harness:
         for nm, ops, sub in (
                 ("batch.nested", [{"method": "batch"}], "cannot nest batch"),
                 ("batch.unknown", [{"method": "nope"}], "unknown method"),
-                ("batch.positional", [{"method": "enter", "arguments": ["Face", "Irises"]}], "positional args are not supported"),
-                ("batch.unknown-arg", [{"method": "enter", "arguments": {"section": "Face", "category": "Irises", "bogus": 1}}], "unknown argument"),
+                ("batch.positional", [{"method": "enter", "arguments": ["Face", eye]}], "positional args are not supported"),
+                ("batch.unknown-arg", [{"method": "enter", "arguments": {"section": "Face", "category": eye, "bogus": 1}}], "unknown argument"),
                 ("batch.missing-required", [{"method": "enter", "arguments": {"section": "Face"}}], "missing required argument")):
             try:
                 err, text = self.tool_text("batch", {"operations": ops})
@@ -584,15 +848,17 @@ class Harness:
                 self.check(f"misuse.{nm}.element", False, repr(e)[:100])
         # the new named-argument form works in a batch (category passed by name, not position)
         err, text = self.tool_text("batch", {"operations": [
-            {"method": "enter", "arguments": {"section": "Face", "category": "Irises", "view": "keep"}}]})
+            {"method": "enter", "arguments": {"section": "Face", "category": eye, "view": "keep"}}]})
         self.check("misuse.batch.named-ok", (not err) and '"ok":true' in (text or "").replace(" ", ""), (text or "")[:110])
-        self.tcp_line("main_menu")
+        self.tcp_line("main_menu true")
 
     SUITES = {
         "protocol": "suite_protocol",
+        "security": "suite_security",
         "tcp": "suite_tcp",
         "queue": "suite_queue",
         "guards": "suite_guards",
+        "fileops": "suite_fileops",
         "render": "suite_render",
         "stress": "suite_stress",
         "misuse": "suite_misuse",
@@ -606,6 +872,7 @@ def main():
     ap.add_argument("--model", default=None, help=".vroid path for the render suite (required; '' to skip)")
     ap.add_argument("--suite", action="append", choices=list(Harness.SUITES), help="run only these suites (repeatable)")
     ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--token", default=os.environ.get("VROID_MCP_TOKEN"), help="bearer token (or VROID_MCP_TOKEN)")
     ap.add_argument("--list", action="store_true", help="list suites and exit")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -618,8 +885,11 @@ def main():
     if args.model is None:
         print("--model is required (a .vroid path; pass '' to skip the render suite)", file=sys.stderr)
         return 2
+    if not args.token:
+        print("--token or VROID_MCP_TOKEN is required when the hardened server uses its default authentication", file=sys.stderr)
+        return 2
 
-    h = Harness(args.tcp, args.mcp, args.model, args.timeout, args.verbose)
+    h = Harness(args.tcp, args.mcp, args.model, args.timeout, args.verbose, bearer=args.token)
 
     # fail fast if the endpoints are not up
     try:

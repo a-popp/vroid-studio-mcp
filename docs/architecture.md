@@ -21,7 +21,8 @@ plugin/VroidStudioMcp/
     Logging.cs              // WriteJson, TransferableGroupDisplayName
     DialogTrace.cs          // debug trace of every engine dialog (un-intercepted windows → dialog_trace.log)
     PresetLabels.cs         // overlay of preset labels (labels/*.json → resourceName→label)
-    ServerSettings.cs       // config of addresses/flags (BepInEx/config) + live restart
+    ServerSettings.cs       // config of loopback addresses/auth/limits/flags + live restart
+    BuildInfo.cs            // canonical plugin version constant
     WinePaths.cs            // host↔app path translation (Wine)
     InteropLogFilter.cs     // log filter for Il2CppInterop ("Failed to init ... backend")
     Perf.cs, PluginLog.cs, NullablePolyfill.cs
@@ -43,7 +44,7 @@ plugin/VroidStudioMcp/
     SettingsUi.cs           // injection of the MCP section into the standard settings dialog
     Icons.cs                // preset previews, texture conversion to PNG
   Commands/
-    CommandServer.cs        // TCP 127.0.0.1:17890, string protocol, main-thread queue + response
+    CommandServer.cs        // authenticated loopback TCP command socket, main-thread queue + response
     CommandDispatcher.cs    // thin router: queue, watchdog, method→handler registry, Test* hooks
     CommandUtil.cs          // common helpers: WaitUntil/Pause/Settle/Arg/ResolveSection/EnterSection
     ArgParse.cs             // strict shared argument parsing (int/float/bool flags/choices + errors)
@@ -61,7 +62,7 @@ plugin/VroidStudioMcp/
       SettingsHandlers.cs   // settingsprobe/dump/state/toggle/edit
       DebugHandlers.cs      // hook/unhook/hooks (runtime method logger)
   MCP/
-    McpHost.cs              // Streamable HTTP JSON-RPC on HttpListener (127.0.0.1:17891/mcp)
+    McpHost.cs              // authenticated loopback Streamable HTTP JSON-RPC (127.0.0.1:17891/mcp)
   Tests/                    // one file per test; they call Editor + the shared harness
     VroidTest.cs            // base: Open/SwitchSection/EnterCategory/WaitUntil/Pause/Settle/Shot/Report
     TestRunner.cs           // drives the test iterator (one step per frame), name→factory registry
@@ -85,7 +86,15 @@ plugin/VroidStudioMcp/
 - **Frame.** `OnTick` is called from several `Update` hooks, so it is protected by a guard on
   `Time.frameCount`: the coroutine driver steps exactly once per frame.
 - **Exit.** `QuitClean()` resets the dirty flag (`MainActionHandler.IsUnSaved`) and exits without
-  the Unsaved dialog.
+  the Unsaved dialog. Public lifecycle commands add policy around that low-level primitive: save-as
+  is constrained to `.vroid`, replacing another existing file requires `overwrite=true`, leaving a
+  dirty session requires explicit `discard=true`, and `exit save` requires an existing in-place file.
+- **Transport security.** `ServerSettings` owns loopback-only listener configuration, the generated
+  machine-local bearer credential, exact browser-origin policy, body/line size limits, and connection
+  limits. `McpHost` enforces Host, Origin/CORS, bearer auth, and HTTP limits before JSON-RPC parsing;
+  `CommandServer` requires an `auth` handshake before command dispatch. The token is never logged or
+  returned by APIs. Security checks are intentionally outside the main-thread command queue so they
+  cannot be bypassed or delayed by editor work.
 
 ## Tests
 

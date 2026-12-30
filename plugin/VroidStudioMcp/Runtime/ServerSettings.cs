@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace VroidStudioMcp;
 
@@ -48,6 +51,16 @@ public static class ServerSettings
     // (the MToon outline) that MSAA alone leaves shimmering.
     internal static float RenderScale { get; private set; } = 2f;
 
+    // Local transport security. Both services are loopback-only. The bearer token is machine-local
+    // and is never logged or exposed through the settings UI/status surface.
+    internal static bool RequireAuth { get; private set; } = true;
+    internal static string AuthToken { get; private set; } = "";
+    internal static string[] AllowedOrigins { get; private set; } = Array.Empty<string>();
+    internal static int MaxRequestBodyBytes { get; private set; } = 1024 * 1024;
+    internal static int MaxTcpLineChars { get; private set; } = 64 * 1024;
+    internal static int MaxHttpConnections { get; private set; } = 32;
+    internal static int MaxTcpConnections { get; private set; } = 16;
+
     // Live updates from the settings UI (validated; apply/restart the affected listener on change).
     internal static void SetEnabled(bool value) { Enabled = value; Apply(); }
     // Runtime MSAA switch (dev command). New RenderTextures use the new sample count; the engine
@@ -56,12 +69,12 @@ public static class ServerSettings
     internal static void SetRenderScale(float value) { RenderScale = Math.Clamp(value, 1f, 4f); Save(); }
     internal static bool SetTcpAddress(string value)
     {
-        if (!TryParse(value, out _, out _)) return false;
+        if (!TryParse(value, out _, out _) || !IsLoopbackBinding(value, out _, out _)) return false;
         TcpAddress = value.Trim(); Apply(); return true;
     }
     internal static bool SetMcpAddress(string value)
     {
-        if (!TryParse(value, out _, out _)) return false;
+        if (!TryParse(value, out _, out _) || !IsLoopbackBinding(value, out _, out _)) return false;
         McpAddress = value.Trim(); Apply(); return true;
     }
 
@@ -71,7 +84,13 @@ public static class ServerSettings
     {
         try
         {
-            if (!File.Exists(FilePath)) { Save(); return; }
+            if (!File.Exists(FilePath))
+            {
+                EnsureAuthToken();
+                Save();
+                LogLoaded();
+                return;
+            }
             using var doc = JsonDocument.Parse(File.ReadAllText(FilePath));
             var root = doc.RootElement;
             if (root.TryGetProperty("enabled", out var en) && (en.ValueKind == JsonValueKind.True || en.ValueKind == JsonValueKind.False))
@@ -98,50 +117,146 @@ public static class ServerSettings
                 AnisoFiltering = an.GetBoolean();
             if (root.TryGetProperty("render_scale", out var rs) && rs.ValueKind == JsonValueKind.Number && rs.TryGetSingle(out var rsf) && rsf >= 1f && rsf <= 4f)
                 RenderScale = rsf;
+            if (root.TryGetProperty("require_auth", out var ra) && (ra.ValueKind == JsonValueKind.True || ra.ValueKind == JsonValueKind.False))
+                ServerSettings.RequireAuth = ra.GetBoolean();
+            if (root.TryGetProperty("auth_token", out var at) && at.ValueKind == JsonValueKind.String)
+                ServerSettings.AuthToken = at.GetString()?.Trim() ?? "";
+            if (root.TryGetProperty("allowed_origins", out var ao) && ao.ValueKind == JsonValueKind.Array)
+                AllowedOrigins = ao.EnumerateArray()
+                    .Where(x => x.ValueKind == JsonValueKind.String)
+                    .Select(x => x.GetString()?.Trim())
+                    .Where(x => !string.IsNullOrEmpty(x))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(32)
+                    .ToArray();
+            if (root.TryGetProperty("max_request_body_bytes", out var rb) && rb.ValueKind == JsonValueKind.Number && rb.TryGetInt32(out var rbi) && rbi >= 1024)
+                MaxRequestBodyBytes = rbi;
+            if (root.TryGetProperty("max_tcp_line_chars", out var tl) && tl.ValueKind == JsonValueKind.Number && tl.TryGetInt32(out var tli) && tli >= 256)
+                MaxTcpLineChars = tli;
+            if (root.TryGetProperty("max_http_connections", out var hc) && hc.ValueKind == JsonValueKind.Number && hc.TryGetInt32(out var hci) && hci >= 1 && hci <= 256)
+                MaxHttpConnections = hci;
+            if (root.TryGetProperty("max_tcp_connections", out var tc) && tc.ValueKind == JsonValueKind.Number && tc.TryGetInt32(out var tci) && tci >= 1 && tci <= 256)
+                MaxTcpConnections = tci;
             if (!TryParse(TcpAddress, out _, out _)) TcpAddress = DefaultTcp;
             if (!TryParse(McpAddress, out _, out _)) McpAddress = DefaultMcp;
-            PluginLog.LogInfo($"servers config: enabled={Enabled} tcp={TcpAddress} mcp={McpAddress} dev_tools={DevTools} param_trace={ParamTrace} dump_artifacts={DumpArtifacts} dialog_trace={DialogTrace} max_batch_ops={MaxBatchOps} msaa={MsaaSamples} aniso={AnisoFiltering} render_scale={RenderScale}");
+            if (!IsLoopbackBinding(TcpAddress, out _, out _))
+                PluginLog.LogError("servers config: tcp address is not loopback-only; the command server will not start");
+            if (!IsLoopbackBinding(McpAddress, out _, out _))
+                PluginLog.LogError("servers config: mcp address is not loopback-only; the MCP server will not start");
+            if (EnsureAuthToken()) Save();
+            LogLoaded();
         }
         catch (Exception e) { PluginLog.LogError($"servers config load failed: {e.Message}"); }
+    }
+
+    private static void LogLoaded()
+    {
+        PluginLog.LogInfo($"servers config: enabled={Enabled} tcp={TcpAddress} mcp={McpAddress} dev_tools={DevTools} param_trace={ParamTrace} dump_artifacts={DumpArtifacts} dialog_trace={DialogTrace} max_batch_ops={MaxBatchOps} msaa={MsaaSamples} aniso={AnisoFiltering} render_scale={RenderScale} require_auth={RequireAuth} allowed_origins={AllowedOrigins.Length}");
+    }
+
+    private static bool EnsureAuthToken()
+    {
+        if (!RequireAuth || !string.IsNullOrWhiteSpace(AuthToken)) return false;
+        var bytes = new byte[32];
+        using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+        ServerSettings.AuthToken = Convert.ToHexString(bytes).ToLowerInvariant();
+        PluginLog.LogInfo("servers config: generated a machine-local auth token");
+        return true;
     }
 
     public static void Save()
     {
         try
         {
-            var json = "{\n" +
-                       $"  \"enabled\": {(Enabled ? "true" : "false")},\n" +
-                       $"  \"tcp\": {JsonSerializer.Serialize(TcpAddress)},\n" +
-                       $"  \"mcp\": {JsonSerializer.Serialize(McpAddress)},\n" +
-                       $"  \"dev_tools\": {(DevTools ? "true" : "false")},\n" +
-                       $"  \"param_trace\": {(ParamTrace ? "true" : "false")},\n" +
-                       $"  \"dump_artifacts\": {(DumpArtifacts ? "true" : "false")},\n" +
-                       $"  \"dialog_trace\": {(DialogTrace ? "true" : "false")},\n" +
-                       $"  \"max_batch_ops\": {MaxBatchOps},\n" +
-                       $"  \"msaa_samples\": {MsaaSamples},\n" +
-                       $"  \"aniso_filtering\": {(AnisoFiltering ? "true" : "false")},\n" +
-                       $"  \"render_scale\": {RenderScale.ToString(System.Globalization.CultureInfo.InvariantCulture)}\n" +
-                       "}\n";
-            File.WriteAllText(FilePath, json, new UTF8Encoding(false));
+            JsonObject root;
+            try { root = File.Exists(FilePath) ? JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject ?? new JsonObject() : new JsonObject(); }
+            catch { root = new JsonObject(); }
+
+            root["enabled"] = Enabled;
+            root["tcp"] = TcpAddress;
+            root["mcp"] = McpAddress;
+            root["dev_tools"] = DevTools;
+            root["param_trace"] = ParamTrace;
+            root["dump_artifacts"] = DumpArtifacts;
+            root["dialog_trace"] = DialogTrace;
+            root["max_batch_ops"] = MaxBatchOps;
+            root["msaa_samples"] = MsaaSamples;
+            root["aniso_filtering"] = AnisoFiltering;
+            root["render_scale"] = RenderScale;
+            root["require_auth"] = RequireAuth;
+            root["auth_token"] = AuthToken;
+            var origins = new JsonArray();
+            foreach (var origin in AllowedOrigins) origins.Add(origin);
+            root["allowed_origins"] = origins;
+            root["max_request_body_bytes"] = MaxRequestBodyBytes;
+            root["max_tcp_line_chars"] = MaxTcpLineChars;
+            root["max_http_connections"] = MaxHttpConnections;
+            root["max_tcp_connections"] = MaxTcpConnections;
+
+            File.WriteAllText(FilePath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n", new UTF8Encoding(false));
         }
         catch (Exception e) { PluginLog.LogError($"servers config save failed: {e.Message}"); }
     }
 
-    /// <summary>Validate "host:port". Host may be an IPv4 address or a DNS name.</summary>
+    internal static bool TokenEquals(string presented)
+    {
+        if (!RequireAuth) return true;
+        if (string.IsNullOrEmpty(AuthToken) || string.IsNullOrEmpty(presented)) return false;
+        var expected = Encoding.UTF8.GetBytes(AuthToken);
+        var actual = Encoding.UTF8.GetBytes(presented);
+        return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+
+    internal static bool OriginAllowed(string origin)
+    {
+        if (string.IsNullOrEmpty(origin)) return true;
+        return AllowedOrigins.Any(allowed => string.Equals(allowed, origin, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Validate "host:port". Host may be an IPv4/IPv6 address or a DNS name.</summary>
     public static bool TryParse(string value, out string host, out int port)
     {
         host = null; port = 0;
         if (string.IsNullOrWhiteSpace(value)) return false;
         var s = value.Trim();
-        int colon = s.LastIndexOf(':');
-        if (colon <= 0 || colon == s.Length - 1) return false;
-        host = s.Substring(0, colon).Trim();
-        var portStr = s.Substring(colon + 1).Trim();
+        string portStr;
+        if (s.StartsWith("[", StringComparison.Ordinal))
+        {
+            int close = s.IndexOf(']');
+            if (close <= 1 || close + 1 >= s.Length || s[close + 1] != ':') return false;
+            host = s.Substring(1, close - 1);
+            portStr = s.Substring(close + 2);
+        }
+        else
+        {
+            int colon = s.LastIndexOf(':');
+            if (colon <= 0 || colon == s.Length - 1 || s.IndexOf(':') != colon) return false;
+            host = s.Substring(0, colon).Trim();
+            portStr = s.Substring(colon + 1).Trim();
+        }
         if (host.Length == 0) return false;
         bool validHost = IPAddress.TryParse(host, out _) || Uri.CheckHostName(host) != UriHostNameType.Unknown;
         if (!validHost) return false;
         if (!int.TryParse(portStr, out port) || port < 1 || port > 65535) return false;
         return true;
+    }
+
+    public static bool IsLoopbackBinding(string value, out string host, out int port)
+    {
+        host = null; port = 0;
+        return TryParse(value, out host, out port) && IsLoopbackHost(host);
+    }
+
+    public static bool IsLoopbackHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        if (IPAddress.TryParse(host, out var ip)) return IPAddress.IsLoopback(ip);
+        try
+        {
+            var addresses = Dns.GetHostAddresses(host);
+            return addresses.Length > 0 && addresses.All(IPAddress.IsLoopback);
+        }
+        catch { return false; }
     }
 
     public static void Apply()

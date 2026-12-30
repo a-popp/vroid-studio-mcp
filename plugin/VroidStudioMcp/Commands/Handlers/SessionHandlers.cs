@@ -60,7 +60,7 @@ public static class SessionHandlers
         // Opening is a separate editor session, exactly like create: require the model select so the
         // caller always makes an explicit decision about unsaved edits (which open would discard).
         if (_inEdit)
-        { ctx.Error = "a model is open; call save then main_menu (keep), or main_menu (discard), then open"; yield break; }
+        { ctx.Error = "a model is open; call save then main_menu (keep), or main_menu with discard=true, then open"; yield break; }
         var win = WinePaths.ToDos(path);
         // Reject directories before touching the engine: File.Exists can report true for a directory
         // under Wine, and ImportFileAndMoveToEditRoot on a directory blocks the main thread forever.
@@ -103,7 +103,7 @@ public static class SessionHandlers
         }
         if (_inEdit)
         {
-            ctx.Error = "a model is open; call save then main_menu (keep), or main_menu (discard), then create";
+            ctx.Error = "a model is open; call save then main_menu (keep), or main_menu with discard=true, then create";
             yield break;
         }
         _loadErrorDialog = null;
@@ -139,6 +139,19 @@ public static class SessionHandlers
         {
             // save-as: write the current model to an explicit path (no file dialog)
             var win = WinePaths.ToDos(path);
+            if (!string.Equals(Path.GetExtension(win), ".vroid", StringComparison.OrdinalIgnoreCase))
+            { ctx.Error = "save: save-as path must end with .vroid"; yield break; }
+            bool overwrite = false;
+            var overwriteArg = CommandUtil.Arg(ctx, 1);
+            if (overwriteArg != null
+                && !ArgParse.Flag(overwriteArg, "overwrite", out overwrite, out var overwriteError, ("true", true), ("false", false)))
+            { ctx.Error = $"save: {overwriteError}"; yield break; }
+            if (Directory.Exists(win) || Directory.Exists(path))
+            { ctx.Error = $"save: not a file path: {path}"; yield break; }
+            if ((File.Exists(win) || File.Exists(path))
+                && !CustomItemSignals.SamePath(win, FileOps.CurrentModelPath())
+                && !overwrite)
+            { ctx.Error = $"save: file exists (pass overwrite=true to replace it): {path}"; yield break; }
             if (mah == null) { ctx.Error = "save: action handler not captured"; yield break; }
             bool ok = false;
             try { ok = Invoke(mah, "SaveSync", win, true) is bool b && b; }
@@ -169,17 +182,30 @@ public static class SessionHandlers
 
     public static IEnumerator Exit(CommandDispatcher.Context ctx)
     {
-        var mode = (CommandUtil.Arg(ctx, 0) ?? "discard").ToLowerInvariant();
+        var modeArg = CommandUtil.Arg(ctx, 0);
+        var mode = modeArg == null ? "" : modeArg.ToLowerInvariant();
+        if (mode.Length == 0)
+        {
+            if (FileOps.IsUnsaved())
+            { ctx.Error = "exit: unsaved changes; pass mode=save or mode=discard explicitly"; yield break; }
+            mode = "discard";
+        }
+        else if (!ArgParse.Choice(mode, "mode", out var choice, out var modeError, "save", "discard"))
+        { ctx.Error = $"exit: {modeError}"; yield break; }
+        else mode = choice == 0 ? "save" : "discard";
+
         if (mode == "save")
         {
-            // Wait for the dirty flag to clear where a real in-place save can happen, instead of a
-            // fixed sleep; a model with no file would pop a native Save-As dialog, so don't wait on it.
+            // Wait for the dirty flag to clear where a real in-place save can happen. A model with
+            // no file would pop a native Save-As dialog, so require an explicit save-as first.
             var savePath = FileOps.CurrentModelPath();
+            if (FileOps.IsUnsaved() && string.IsNullOrEmpty(savePath))
+            { ctx.Error = "exit: model has no file yet; call save with a path first, or pass mode=discard"; yield break; }
             bool wasDirty = FileOps.IsUnsaved();
             if (_editRootVm != null) Invoke(_editRootVm, "Save");
-            if (!string.IsNullOrEmpty(savePath)) yield return CommandUtil.WaitUntil(() => !FileOps.IsUnsaved(), 20f);
-            else yield return CommandUtil.Pause(0.5f);
+            yield return CommandUtil.WaitUntil(() => !FileOps.IsUnsaved(), 20f);
             PluginLog.LogDebug($"exit save: path='{savePath}' wasDirty={wasDirty} dirtyAfter={FileOps.IsUnsaved()}");
+            if (FileOps.IsUnsaved()) { ctx.Error = "exit: save did not finish; not quitting"; yield break; }
         }
         ctx.Result = mode;
         FileOps.QuitClean();
@@ -187,13 +213,20 @@ public static class SessionHandlers
 
     public static IEnumerator MainMenu(CommandDispatcher.Context ctx)
     {
+        bool discard = false;
+        var discardArg = CommandUtil.Arg(ctx, 0);
+        if (discardArg != null
+            && !ArgParse.Flag(discardArg, "discard", out discard, out var discardError, ("true", true), ("false", false)))
+        { ctx.Error = $"main_menu: {discardError}"; yield break; }
+        if (FileOps.IsUnsaved() && !discard)
+        { ctx.Error = "main_menu: unsaved changes; call save first or pass discard=true"; yield break; }
         var handler = MainActionHandler();
         if (handler != null) Set(handler, "IsUnSaved", false);
         if (_editRootVm != null) Invoke(_editRootVm, "BackToModelSelect");
         // BackToModelSelect (if it fired) resets the session via its hook; if the edit-root VM was
         // never captured (e.g. after a failed open) reset here so main_menu always recovers.
         if (_inEdit) ResetSession();
-        ctx.Result = "main menu";
+        ctx.Result = discard ? "main menu (discarded unsaved changes)" : "main menu";
         yield break;
     }
 }

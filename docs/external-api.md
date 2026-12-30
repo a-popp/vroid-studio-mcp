@@ -8,16 +8,62 @@ and the transport details a client must respect.
 
 Editor control is offered over MCP (Streamable HTTP), with a raw line protocol as a
 debugging/scripting companion. Both dispatch to the same `CommandDispatcher` on the Unity main
-thread; command and tool names are identical.
+thread; command and tool names are identical. Both listeners are loopback-only.
 
-| Transport | Address | Purpose |
-|---|---|---|
-| MCP (Streamable HTTP) | `http://<host>:17891/mcp` | primary client interface (`initialize` / `tools/list` / `tools/call`) |
-| Raw line protocol | `tcp://<host>:17890` | debugging/scripting; text line or JSON-RPC 2.0 |
+| Transport | Default address | Purpose | Authentication |
+|---|---|---|---|
+| MCP (Streamable HTTP) | `http://127.0.0.1:17891/mcp` | primary client interface (`initialize` / `tools/list` / `tools/call`) | `Authorization: Bearer <machine-local token>` |
+| Raw line protocol | `tcp://127.0.0.1:17890` | debugging/scripting; text line or JSON-RPC 2.0 | first line: `auth <machine-local token>` |
 
 Configuration is stored in `<BepInEx>/config/com.kokokoshka.vroidstudiomcp.servers.json`; the address and
 the `dev_tools` flag are also editable from the in-app Settings dialog, section **Programmatic
-Control (MCP)**.
+Control (MCP)**. Security-critical values are deliberately not editable in the dialog.
+
+## Transport security and authentication
+
+The control surface can write model files, so this fork is secure-by-default even though it is a
+loopback service:
+
+- `require_auth` defaults to `true`. On first run the plugin generates a random 256-bit hexadecimal
+  `auth_token` in `servers.json` when one is absent. The token is machine-local configuration; it is
+  never written to logs, status responses, tool output, or the settings UI.
+- MCP clients must send `Authorization: Bearer <token>`. Missing or incorrect credentials receive
+  HTTP 401 with a Bearer challenge. Token comparison is constant-time.
+- Raw TCP clients must send `auth <token>` as the first line. Until authentication succeeds, every
+  command is rejected.
+- Bind addresses must be loopback (`127.0.0.1`, `localhost`, or `::1`); non-loopback listener
+  configuration is refused at startup and by the settings UI. MCP additionally rejects non-loopback
+  remote endpoints at request time as defence in depth.
+- HTTP `Host` validation is enabled as a DNS-rebinding defence. The request URL host and port must
+  match the configured loopback listener.
+- Browser origins are denied by default. There is no wildcard CORS. A request carrying an `Origin`
+  header is rejected unless the exact origin is listed in `allowed_origins`; `Origin: null` is not
+  accepted. Native clients normally do not send `Origin` and are unaffected. CORS preflight is
+  answered only for an explicitly allowed origin and includes `Authorization` in the allowed headers.
+- Request and connection bounds are enforced: `max_request_body_bytes` (default 1 MiB, HTTP 413),
+  `max_tcp_line_chars` (default 64 KiB), `max_http_connections` (default 32, HTTP 429 when exceeded),
+  and `max_tcp_connections` (default 16). These are availability guardrails, not a complete DoS
+  solution.
+
+`require_auth=false` is an explicit compatibility escape hatch for trusted local automation. It does
+not weaken the loopback, Host, or Origin checks; disabling authentication is not recommended.
+
+### Migration from unauthenticated clients
+
+Clients written for upstream versions must be updated before connecting to this fork:
+
+1. Read the machine-local token through the client platform's secret mechanism or use
+   `tools/local_setup.py` to write ignored client-local configuration; do not hard-code it.
+2. Send it as `Authorization: Bearer <token>` on every MCP HTTP request. For the raw protocol, send
+   `auth <token>` as the first line and wait for the handshake result before sending commands.
+3. Use an exact loopback URL/host matching the configured listener. Do not rely on wildcard CORS:
+   browser clients need an exact entry in `allowed_origins` and should generally use a native local
+   companion instead.
+4. Handle explicit file-operation errors: save-as overwrite now needs `overwrite=true`, leaving a
+   dirty session needs `discard=true`, and `exit` requires an explicit mode while unsaved changes exist.
+
+Wire protocol shapes, tool names, JSON-RPC methods, and ordinary command arguments are otherwise
+unchanged unless noted in this document.
 
 ## Design principles
 
@@ -34,20 +80,26 @@ Control (MCP)**.
 
 ## Threat model
 
-The service targets a **local, honest but careless client** on loopback; it does not defend against
-attackers.
+The service targets a **local client on loopback** and now includes baseline resistance to the two
+most important local confused-deputy cases: browser drive-by requests and accidental exposure on a
+non-loopback interface. It is still not a hardened multi-tenant network service and must not be
+exposed to a LAN or the Internet.
 
+- Authentication, loopback binding, Host validation, exact-origin CORS, request-size limits, and
+  connection limits are described in **Transport security and authentication**. They are covered by
+  the external `security` suite.
 - For any invalid, missing or wrong-typed argument the client receives a clear error; the server does
   not return HTTP 500 and does not leave the session ambiguous — `ping` (MCP, bypassing the queue)
   and `state` must keep responding. This is covered by the `misuse` test suite.
-- Deliberately **outside the threat model**: huge requests (batches of tens of thousands of
-  operations, megabyte strings/labels). This is a DoS, not carelessness; the effect is a temporary
-  main-thread stall, cured by a restart.
-- Guards against honest mistakes: `open` rejects non-files and non-regular files (directories,
-  special files); the camera rejects non-finite and absurd magnitudes (`|v| > 1e6`); numbers, colors,
+- Large-request behaviour is bounded by transport and batch limits, but a local process that already
+  has the token can still consume editor resources. Treat the token as a machine-local secret and do
+  not expose it to untrusted clients.
+- Guards against mistakes: `open` rejects non-files and non-regular files (directories,
+  special files); save-as is constrained to `.vroid`; overwrite and unsaved-discard operations require
+  explicit opt-in; the camera rejects non-finite and absurd magnitudes (`|v| > 1e6`); numbers, colors,
   indexes and preview ranges are range-checked.
-- MCP enforces a loopback check on `RemoteEndPoint`; the TCP front does not. Non-loopback addresses
-  are therefore not supported (file commands operate on paths of the machine running the app).
+- File commands operate on paths of the machine running the app. The API intentionally remains a
+  powerful local automation surface: the bearer token is the access boundary, not a sandbox.
 
 ## Session state
 
@@ -207,16 +259,20 @@ model.
   skipped (`saved:false`) and the stored file is exported as-is. `save=false` exports the stored file
   without touching the model. `overwrite=false` refuses to replace an existing file. Returns
   `{exported, section, category, id, name, path, bytes, worn, saved, save_requested}`. Blocking.
-- `save [path]` — without a path, saves in place (`saved`); with a path, performs save-as
-  (`MainActionHandler.SaveSync(path)`, no dialog) and returns the resolved path. Both variants are
-  confirmed by a signal rather than a fixed pause (save-as: the file appears; in-place: the dirty flag
-  `IsUnSaved` clears); otherwise `{ok:false,error}`. After save-as the path is registered on the
-  engine, so a later `save` without a path writes to the new file.
+- `save(path?, overwrite?)` — without a path, saves in place (`saved`) and requires that the model
+  already has a file; a freshly created model has none, so pass a path first instead of triggering the
+  editor's native Save-As dialog. With a path, performs save-as (`MainActionHandler.SaveSync(path)`,
+  no dialog) and returns the resolved path. Save-as paths must end in `.vroid`. Saving over the
+  model's own current file is allowed; replacing any other existing file requires explicit
+  `overwrite=true` and otherwise fails. Both variants are confirmed by a signal rather than a fixed
+  pause (save-as: the file appears; in-place: the dirty flag `IsUnSaved` clears); otherwise
+  `{ok:false,error}`. After save-as the path is registered on the engine/plugin session, so a later
+  `save` without a path writes to the new file.
 - `create <female|male>` — a new character from a built-in template (the same choice as the stock
   "Create New Model" dialog). Blocking, like `open`: on return the model is built and
   `state.ready=true`. Valid only from the start screen; with a model open it returns
   "first save/main_menu", forcing the caller to resolve pending changes explicitly (`save` →
-  `main_menu`, or `main_menu` to discard). Returns `{gender, variant}`.
+  `main_menu`, or `main_menu` with `discard=true`). Returns `{gender, variant}`.
 - `preset_preview_list(section, category, ids)` and
   `preset_preview_range(section, category, start, count)` — visual selection of presets by the same
   continuous `id` (custom items included). The list variant takes 1..12 explicit ids; the range
@@ -231,12 +287,14 @@ model.
 - `screenshot(mode)` — preview-only PNG. `inline` (MCP default) returns a base64 image without writing
   to disk; `file` writes `screenshot.png` (raw-protocol default); `both` does both. Requires an open
   model; `ui_screenshot` is the exception and works without one.
-- `main_menu()` — return to the main menu (resets the dirty flag, no dialog).
+- `main_menu(discard?)` — return to the model select. A clean model returns without extra arguments.
+  With unsaved changes the call fails unless `discard=true` is passed explicitly; otherwise save first.
+  Unsaved edits are never discarded implicitly.
 - **`batch`** — an array of operations executed sequentially on the main thread with a per-element
   result: `{method, arguments}` objects (MCP) or an array of commands (raw protocol). MCP `batch` takes
   **named arguments only**: `arguments` is an object with exactly the same keys as that tool's
-  `inputSchema` (e.g. `{"method":"enter","arguments":{"section":"Face","category":"Irises"}}`,
-  `{"method":"hair_group_add","arguments":{"category":"Front","from":"look/fringe","name":"Bangs"}}`).
+  `inputSchema` (for example `{"method":"enter","arguments":{"section":"Face","category":"Eyes"}}`;
+  use the exact category returned by `categories` on the running editor build).
   A positional array in `arguments` is rejected, an unknown key or a missing required argument is an
   error, so an operation can never silently land on the wrong parameter. `method` is any tool name,
   including `help`; array-valued arguments (e.g. `preset_preview_list` `indexes`) stay JSON arrays.
@@ -292,10 +350,13 @@ The agent must not be left with the "unsaved changes" dialog.
 
 - `SaveAndExit()` — save, wait, quit.
 - `ExitWithoutSave()` — reset dirty (`MainActionHandler.IsUnSaved=false`), then `Application.Quit()`.
-- `BackToModelSelect()` — return to the main menu, also resetting dirty.
-- Plugin surface: `QuitClean()`, the `exit` command/tool (`save`/`discard`), and `main_menu`.
-  `exit save` waits for the in-place save to finish (with a timeout) before quitting; `discard`
-  resets dirty and quits.
+- `BackToModelSelect()` — return to the model select. The public `main_menu` wrapper requires
+  explicit `discard=true` when unsaved edits exist.
+- Plugin surface: `QuitClean()`, the `exit` command/tool (`mode` = `save`/`discard`), and
+  `main_menu`. With unsaved changes `exit` requires an explicit mode; with a clean model the mode may
+  be omitted. `exit save` uses only the existing in-place file, so a newly created model must be
+  save-as'd first; it waits for the save to finish (with a timeout) before quitting. `discard` resets
+  dirty and quits.
 
 ## Developer and debug surface
 
@@ -307,9 +368,11 @@ stay on the developer surface (identifier parsing — `internal-api.md` §5).
 
 ## Implementation notes
 
-- **Network:** `HttpListener` binds `0.0.0.0:17891`, so the MCP handler explicitly rejects
-  non-loopback clients (`RemoteEndPoint` → `403`). The raw command server binds `127.0.0.1:17890`
-  directly. Remote clients are not supported.
+- **Network:** both services bind only configured loopback endpoints (default
+  `127.0.0.1:17891` and `127.0.0.1:17890`); non-loopback listener configuration is refused. The MCP
+  handler additionally rejects non-loopback remote endpoints (`RemoteEndPoint` → `403`) as defence
+  in depth. Host-header validation, exact-origin CORS, bearer authentication, and size/connection
+  limits are applied before dispatch. Remote clients are not supported.
 - **HTTP framing:** every MCP response is sent with an explicit `Content-Length` and
   `Connection: close` (`KeepAlive=false`). Otherwise the runtime uses `Transfer-Encoding: chunked`,
   whose terminator is not flushed under Wine on non-keep-alive connections — the client hangs,

@@ -36,7 +36,18 @@
       "mcp__github-mcp-server__search_issues",
       "mcp__github-mcp-server__search_pull_requests",
       "mcp__github-mcp-server__search_repositories",
-      "mcp__github-mcp-server__search_users"
+      "mcp__github-mcp-server__search_users",
+      "mcp__vroid-studio-mcp__state",
+      "mcp__vroid-studio-mcp__sections",
+      "mcp__vroid-studio-mcp__categories",
+      "mcp__vroid-studio-mcp__enter",
+      "mcp__vroid-studio-mcp__presets",
+      "mcp__vroid-studio-mcp__preset_preview_list",
+      "mcp__vroid-studio-mcp__preset_preview_range",
+      "mcp__vroid-studio-mcp__camera",
+      "mcp__vroid-studio-mcp__screenshot",
+      "mcp__vroid-studio-mcp__status",
+      "mcp__vroid-studio-mcp__help"
     ],
     "deny": [
       "Read(.git/**)",

@@ -22,7 +22,7 @@ state, which is also why it works with the window unfocused or minimized.
 
 ## Documentation
 
-- [`README.md`](README.md) / [`README.ru.md`](README.ru.md) — end-user documentation (bilingual).
+- [`README.md`](README.md) — end-user documentation.
 - [`docs/internal-api.md`](docs/internal-api.md) — reverse-engineered internal API: terminology, key
   classes, hook map (RVA), events, VRM-export entry points.
 - [`docs/external-api.md`](docs/external-api.md) — the client-facing contract (MCP): sections →
@@ -34,10 +34,8 @@ state, which is also why it works with the window unfocused or minimized.
 - [`docs/artist-agent-prompt.md`](docs/artist-agent-prompt.md) — an example agent system prompt.
 - `output/il2cpp/index/` — generated dump index (`types.jsonl`, `methods.tsv`), not in git.
 
-**Documentation language.** Internal/developer documentation (everything under `docs/` except the
-READMEs, plus this file) is written in **English**. End-user documentation is bilingual:
-`README.md` (English, default) and `README.ru.md` (Russian), cross-linked at the top. Do not add
-Russian prose anywhere else.
+**Documentation language.** All documentation in this fork is written in **English**. Do not add
+Russian prose or other parallel translation files.
 
 ## Repository layout
 
@@ -96,9 +94,9 @@ crashes the process (`xcb_connection_has_error`). On Windows these are not neede
 ## The control interface
 
 - **MCP (Streamable HTTP): `http://127.0.0.1:17891/mcp`** — the primary client surface
-  (`initialize` / `tools/list` / `tools/call`).
+  (`initialize` / `tools/list` / `tools/call`), authenticated with a bearer header by default.
 - **Raw line protocol: `127.0.0.1:17890`** — text / JSON-RPC 2.0, intended for debugging and
-  scripting (e.g. `telnet`/`nc` or a small Python client).
+  scripting (e.g. `telnet`/`nc` or a small Python client), with an `auth` handshake by default.
 
 Both sit on the same main-thread command queue. The complete command/tool reference, argument
 semantics, formats and transport details are in [`docs/external-api.md`](docs/external-api.md) — do
@@ -106,12 +104,14 @@ not duplicate them elsewhere. Start from `state` / `sections` / `categories` / `
 category names are case-sensitive, and `enter` returns a single list of numeric and color parameters
 with stable `path`s.
 
-Configuration lives in `<app>/BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`: addresses,
-`dev_tools`, `param_trace` (per-setter `param_trace.log` trace; also logs at `Debug`, expensive),
+Configuration lives in `<app>/BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`: loopback
+addresses, `require_auth`/`auth_token`/`allowed_origins`, request/connection limits, `dev_tools`,
+`param_trace` (per-setter `param_trace.log` trace; also logs at `Debug`, expensive),
 `dump_artifacts` (diagnostic file dumps; off unless re-verifying a new editor build), `dialog_trace`
 (dialog-window tracing; see [`docs/quirks.md`](docs/quirks.md)), `max_batch_ops`, and preview-quality flags
 (`msaa_samples`, `render_scale`, `aniso_filtering`). The address and `dev_tools` can also be changed
-from the in-app Settings dialog, section **Programmatic Control (MCP)**.
+from the in-app Settings dialog, section **Programmatic Control (MCP)**. The token is machine-local:
+never print it, commit it, or copy it into chat; load it programmatically when a test or client needs it.
 
 ## Testing
 
@@ -162,11 +162,18 @@ negotiation, concurrency/batch queue semantics, guards, the end-to-end "change �
 changed" render check, argument stress and error handling.
 
 ```bash
-python3 tools/api-tests/api_tests.py --model <path.vroid>   # all suites
+python3 tools/api-tests/api_tests.py --model <absolute-path.vroid>   # all suites
 python3 tools/api-tests/api_tests.py --suite protocol --list
 ```
 
-`--model` is required (pass `''` to skip the render suite). Exit code is non-zero on failure.
+`--model` is required (pass `''` to skip the render suite). Use an absolute host path: `open` is
+resolved by the app process, not by the harness's working directory. Exit code is non-zero on failure.
+
+The hardened server requires authentication. Pass `--token <token>` or set `VROID_MCP_TOKEN` in the
+environment before running the harness. Do not print or commit the machine-local value; load it into
+the environment inside a wrapper script if it must come from the app's local config. TCP clients
+authenticate implicitly through the same token, and the `security` suite additionally verifies wrong
+and missing credentials with generated invalid values.
 
 ## Nuances that most often break things
 
@@ -194,6 +201,6 @@ accepted.
 - Command arguments are parsed through `Commands/ArgParse.cs` (strict, actionable errors); do not add a
   per-handler boolean/switch parser or a silent fallback.
 - Refer to VRoid Studio as the **app** (a 3D editor), not a "game", in documentation and comments.
-- **Documentation language:** internal docs in English; end-user docs (READMEs) bilingual EN + RU.
+- **Documentation language:** all docs in English.
 - Code and identifiers are English.
 - Not committed to git: the app, BepInEx, dumps, `run/`, and binary tools (see `.gitignore`).

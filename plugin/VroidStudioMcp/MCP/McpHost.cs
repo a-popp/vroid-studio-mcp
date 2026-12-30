@@ -23,6 +23,7 @@ public static class McpHost
     private static HttpListener _listener;
     private static volatile bool _running;
     private static bool _loopbackOnly = true;
+    private static int _activeConnections;
 
     // Progress of the MCP `batch` currently executing, for the out-of-queue `status` tool. volatile:
     // written on the batch's handler thread, read on the status handler thread.
@@ -195,15 +196,16 @@ public static class McpHost
             ["sessions"] =
                 "SESSIONS\n" +
                 "- open(path) and create(gender) are only valid from the model select and BLOCK until the model is ready. If a model is " +
-                "open, first save then main_menu (keep), or main_menu (discard). Unsaved edits are never discarded implicitly.\n" +
+                "open, first save then main_menu (keep), or main_menu with discard=true. Unsaved edits are never discarded implicitly.\n" +
                 "- Model-dependent tools (categories, enter, presets, select_preset, set_param, save, camera, screenshot, " +
                 "label_set, preset_preview_*) require an open model; at the model select they return an error ('no model open') " +
                 "instead of touching stale session state. ui_screenshot is the exception: it works without a model.\n" +
                 "- Section and category names are CASE-SENSITIVE: pass them exactly as listed by sections()/categories().\n" +
                 "- save: with a path it is save-as; without a path it saves in place only if the model already has a file (a freshly " +
                 "created model has none, so pass a path).\n" +
-                "- main_menu returns to the model select without quitting. exit quits the application (mode save|discard); " +
-                "for save it waits until the in-place save finishes (dirty flag cleared) before quitting.",
+                "- main_menu returns to the model select without quitting; with unsaved changes it requires discard=true. " +
+                "exit quits the application (mode save|discard); with unsaved changes the mode is explicit, and save " +
+                "requires an existing in-place file (save-as first for a newly created model).",
             ["paths"] = "PATHS\n- " + PathHint,
         };
     }
@@ -226,10 +228,12 @@ public static class McpHost
         if (!ServerSettings.Enabled) { PluginLog.LogInfo("mcp: disabled"); return; }
         if (!ServerSettings.TryParse(ServerSettings.McpAddress, out var host, out var port))
         { PluginLog.LogError($"mcp: bad address '{ServerSettings.McpAddress}'"); return; }
+        if (!ServerSettings.IsLoopbackBinding(ServerSettings.McpAddress, out _, out _))
+        { PluginLog.LogError("mcp: refusing to start on a non-loopback address"); return; }
         try
         {
-            var prefixHost = (host == "0.0.0.0" || host == "*" || host == "+") ? "+" : host;
-            _loopbackOnly = IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
+            _loopbackOnly = true;
+            var prefixHost = host.Contains(":") ? $"[{host}]" : host;
             var prefix = $"http://{prefixHost}:{port}/mcp/";
             _listener = new HttpListener();
             _listener.Prefixes.Add(prefix);
@@ -258,7 +262,24 @@ public static class McpHost
             HttpListenerContext context;
             try { context = listener.GetContext(); }
             catch (Exception e) { if (_running) PluginLog.LogError($"mcp accept: {e.Message}"); else break; continue; }
-            new Thread(() => Handle(context)) { IsBackground = true }.Start();
+            if (Interlocked.Increment(ref _activeConnections) > ServerSettings.MaxHttpConnections)
+            {
+                Interlocked.Decrement(ref _activeConnections);
+                try
+                {
+                    context.Response.StatusCode = 429;
+                    context.Response.ContentLength64 = 0;
+                    context.Response.KeepAlive = false;
+                    context.Response.Close();
+                }
+                catch { }
+                continue;
+            }
+            new Thread(() =>
+            {
+                try { Handle(context); }
+                finally { Interlocked.Decrement(ref _activeConnections); }
+            }) { IsBackground = true }.Start();
         }
     }
 
@@ -267,52 +288,67 @@ public static class McpHost
         var response = context.Response;
         try
         {
-            response.Headers["Access-Control-Allow-Origin"] = "*";
             // Force connection close: keep-alive under Wine's HttpListener leaks the accepted
             // connection, and after ~140 sequential requests the listener stops accepting entirely.
             response.KeepAlive = false;
             var request = context.Request;
+            var origin = request.Headers["Origin"];
+            bool hasOrigin = !string.IsNullOrEmpty(origin);
+            bool originAllowed = hasOrigin && ServerSettings.OriginAllowed(origin);
+            if (originAllowed)
+            {
+                response.Headers["Access-Control-Allow-Origin"] = origin;
+                response.Headers["Vary"] = "Origin";
+            }
 
-            // Wine's http.sys binds the socket on 0.0.0.0; enforce loopback at the request level
-            // only when the configured endpoint is itself loopback.
+            // Wine's http.sys can bind broadly even when the requested endpoint is loopback; keep
+            // the request-level check as defence in depth. Bind configuration itself is loopback-only.
             var remote = request.RemoteEndPoint?.Address;
             if (_loopbackOnly && remote != null && !System.Net.IPAddress.IsLoopback(remote))
-            {
-                response.StatusCode = 403;
-                response.ContentLength64 = 0;
-                response.Close();
-                return;
-            }
+            { WriteEmpty(response, 403); return; }
+
+            if (!HostAllowed(request))
+            { WriteEmpty(response, 403); return; }
+
+            if (hasOrigin && !originAllowed)
+            { WriteEmpty(response, 403); return; }
 
             if (request.HttpMethod == "OPTIONS")
             {
-                response.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
-                response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id, MCP-Protocol-Version";
-                response.StatusCode = 204;
-                response.ContentLength64 = 0;
-                response.Close();
+                if (originAllowed)
+                {
+                    response.Headers["Access-Control-Allow-Methods"] = "POST, DELETE, OPTIONS";
+                    response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Authorization";
+                }
+                WriteEmpty(response, 204);
                 return;
             }
 
-            if (request.HttpMethod == "DELETE") { response.StatusCode = 200; response.ContentLength64 = 0; response.Close(); return; }
+            if (!Authorized(request))
+            {
+                response.Headers["WWW-Authenticate"] = "Bearer realm=\"vroid-studio-mcp\"";
+                WriteEmpty(response, 401);
+                return;
+            }
+
+            if (request.HttpMethod == "DELETE") { WriteEmpty(response, 200); return; }
 
             if (request.HttpMethod != "POST")
             {
                 // We don't offer server-initiated SSE; per spec that's allowed (405).
-                response.StatusCode = 405;
-                response.ContentLength64 = 0;
-                response.Close();
+                WriteEmpty(response, 405);
                 return;
             }
 
-            string body;
-            using (var reader = new System.IO.StreamReader(request.InputStream, Encoding.UTF8)) body = reader.ReadToEnd();
+            if (!TryReadBody(request, out var body))
+            { WriteEmpty(response, 413); return; }
+
             string reply; string sessionId;
             try { reply = Process(body, out sessionId); }
             catch (JsonException e) { sessionId = null; reply = Error(null, -32700, "Parse error: " + e.Message); }
             response.ContentType = "application/json";
             if (sessionId != null) response.Headers["Mcp-Session-Id"] = sessionId;
-            if (reply == null) { response.StatusCode = 202; response.ContentLength64 = 0; response.Close(); return; }
+            if (reply == null) { WriteEmpty(response, 202); return; }
             // Explicit Content-Length: without it the runtime uses chunked encoding, and under Wine
             // the terminating chunk is not flushed on a non-keep-alive connection (clients hang) and
             // connections leak until the listener stops accepting (~140 sequential requests).
@@ -324,8 +360,55 @@ public static class McpHost
         catch (Exception e)
         {
             PluginLog.LogError($"mcp handler: {e.Message}");
-            try { response.StatusCode = 500; response.ContentLength64 = 0; response.Close(); } catch { }
+            try { WriteEmpty(response, 500); } catch { }
         }
+    }
+
+    private static void WriteEmpty(HttpListenerResponse response, int status)
+    {
+        response.StatusCode = status;
+        response.ContentLength64 = 0;
+        response.KeepAlive = false;
+        response.Close();
+    }
+
+    private static bool Authorized(HttpListenerRequest request)
+    {
+        if (!ServerSettings.RequireAuth) return true;
+        var header = request.Headers["Authorization"];
+        const string prefix = "Bearer ";
+        if (string.IsNullOrEmpty(header) || !header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        return ServerSettings.TokenEquals(header.Substring(prefix.Length).Trim());
+    }
+
+    private static bool HostAllowed(HttpListenerRequest request)
+    {
+        if (!ServerSettings.TryParse(ServerSettings.McpAddress, out var expectedHost, out var expectedPort)) return false;
+        var url = request.Url;
+        if (url == null || url.Port != expectedPort) return false;
+        return string.Equals(NormalizeHost(url.Host), NormalizeHost(expectedHost), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeHost(string host) =>
+        (host ?? "").Trim().Trim('[', ']').ToLowerInvariant();
+
+    private static bool TryReadBody(HttpListenerRequest request, out string body)
+    {
+        body = null;
+        var max = ServerSettings.MaxRequestBodyBytes;
+        if (request.ContentLength64 > max) return false;
+        using var ms = new System.IO.MemoryStream();
+        var buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = request.InputStream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > max) return false;
+            ms.Write(buffer, 0, read);
+        }
+        body = Encoding.UTF8.GetString(ms.ToArray());
+        return true;
     }
 
     // Returns null for notifications (no response body).
@@ -362,7 +445,7 @@ public static class McpHost
             {
                 ["protocolVersion"] = requested != null && KnownProtocols.Contains(requested) ? requested : ProtocolVersion,
                 ["capabilities"] = new Dictionary<string, object> { ["tools"] = new Dictionary<string, object>() },
-                ["serverInfo"] = new Dictionary<string, object> { ["name"] = "vroid-studio-mcp", ["version"] = "1.0.0" },
+                ["serverInfo"] = new Dictionary<string, object> { ["name"] = "vroid-studio-mcp", ["version"] = BuildInfo.Version },
                 ["instructions"] = Instructions + "\n" + PathHint + "\n",
             });
         }
@@ -855,7 +938,7 @@ public static class McpHost
               "state() after open. path: a host path (e.g. " + HostPathExample + "). Returns the resolved " +
               "host path. " +
               "Only valid from the model select (like create): if a model is open, first call save then " +
-              "main_menu (keep), or main_menu (discard), then open. Unsaved edits are never discarded implicitly.",
+              "main_menu (keep), or main_menu with discard=true, then open. Unsaved edits are never discarded implicitly.",
               new[] { "path" }, new[] { "path" },
               new() { ["path"] = P("string", "Path to a .vroid file (e.g. " + HostPathExample + ").") }),
 
@@ -863,7 +946,7 @@ public static class McpHost
               "Create a fresh model from the built-in Male/Female template (the choice shown by the editor's " +
               "'Create New Model' dialog). gender is required: 'female' or 'male'. BLOCKS until the model is fully " +
               "built and ready, exactly like open (do NOT poll state() after it). Only valid from the model select: " +
-              "if a model is open, first call save then main_menu (keep), or main_menu (discard), then create. " +
+              "if a model is open, first call save then main_menu (keep), or main_menu with discard=true, then create. " +
               "Returns {gender, variant}.",
               new[] { "gender" }, new[] { "gender" },
               new() { ["gender"] = EnumSchema("Template to create.", "female", "male") }),
@@ -1041,7 +1124,7 @@ public static class McpHost
               "(default) first saves the worn item's current design into its reusable file, so unsaved edits are " +
               "included; for an unworn item that step is skipped (saved=false) and the stored file is exported " +
               "as-is. save=false exports the stored file without touching the model. overwrite=false refuses to " +
-              "replace an existing file (default true). The .vroidcustomitem extension is appended when the path " +
+              "replace an existing file (default false). The .vroidcustomitem extension is appended when the path " +
               "has none. Returns {exported, section, category, id, name, path, bytes, worn, saved, save_requested}. " +
               "Blocking.",
               new[] { "section", "category", "index", "path", "save", "overwrite" },
@@ -1053,13 +1136,13 @@ public static class McpHost
                   ["index"] = P("integer", "Preset id from presets() (kind 'custom')."),
                   ["path"] = P("string", "Host path for the exported file ('.vroidcustomitem' is appended when the path has no extension)."),
                   ["save"] = P("boolean", "Include the worn item's current design (default true; ignored for an unworn item)."),
-                  ["overwrite"] = P("boolean", "Replace an existing file at path (default true; false refuses instead of overwriting)."),
+                  ["overwrite"] = P("boolean", "Replace an existing file at path (default false; true is required to overwrite)."),
               }),
 
 
             T("set_param",
               "Set one parameter of a category. Address it by its stable global 'path' from enter() " +
-              "(e.g. 'Face/Irises/L Eye'), or by its short name/label (numeric: 'Iris Size (X)'; colors: 'L Eye', 'Main Color'), " +
+              "(e.g. 'Face/Eyes/L Eye'), or by its short name/label (numeric: 'Iris Size (X)'; colors: 'L Eye', 'Main Color'), " +
               "or by its numeric 'index' (valid only for the category you just entered). " +
               "value: a float as a string for 'float'/'combined', or a color as '#RRGGBB' (or 'r,g,b' in 0..1) for 'color'. " +
               "Blocks until applied. Returns {index,label,value}.",
@@ -1068,7 +1151,7 @@ public static class McpHost
               {
                   ["section"] = EnumSchema("Section label.", sections),
                   ["category"] = P("string", "Category/tab name from categories()."),
-                  ["index"] = P("string", "Global path from enter() (e.g. \"Face/Irises/L Eye\"), or a short name/label (e.g. \"L Eye\", \"Iris Size (X)\"), or a numeric index as a string."),
+                  ["index"] = P("string", "Global path from enter() (e.g. \"Face/Eyes/L Eye\"), or a short name/label (e.g. \"L Eye\", \"Iris Size (X)\"), or a numeric index as a string."),
                   ["value"] = new Dictionary<string, object>
                   {
                       ["description"] = "Float for numeric parameters, or '#RRGGBB' / 'r,g,b' (0..1) for color.",
@@ -1138,16 +1221,23 @@ public static class McpHost
               }),
 
             T("save",
-              "Save the model (blocking, ~few seconds). With 'path' it does a save-as to that file (no dialog) and " +
-              "returns the resolved host path. Without 'path' it saves in place and returns 'saved' - but only if " +
-              "the model already has a file; for a freshly created (unsaved) model it fails with an error instead of " +
-              "opening the editor's native save dialog, so pass a path then. path is a host path (e.g. " + HostPathExample + ").",
-              new[] { "path" }, Array.Empty<string>(),
-              new() { ["path"] = P("string", "Optional target .vroid path for save-as (e.g. " + HostPathExample + ").") }),
+              "Save the model (blocking, ~few seconds). With 'path' it does a save-as to that .vroid file (no dialog) and " +
+              "returns the resolved host path. Save-as refuses to replace an existing different file unless overwrite=true. " +
+              "Without 'path' it saves in place and returns 'saved' - but only if the model already has a file; for a freshly " +
+              "created (unsaved) model it fails with an error instead of opening the editor's native save dialog, so pass a path then. " +
+              "path is a host path (e.g. " + HostPathExample + ").",
+              new[] { "path", "overwrite" }, Array.Empty<string>(),
+              new()
+              {
+                  ["path"] = P("string", "Optional target .vroid path for save-as (e.g. " + HostPathExample + ")."),
+                  ["overwrite"] = P("boolean", "Replace an existing different file at path (default false; true is required to overwrite)."),
+              }),
 
             T("main_menu",
-              "Return to the main menu without quitting; clears the unsaved flag so no dialog is shown.",
-              Array.Empty<string>(), Array.Empty<string>(), new()),
+              "Return to the main menu without quitting. If the model has unsaved changes this call refuses unless " +
+              "discard=true is passed explicitly; otherwise save first. A clean model returns without extra arguments.",
+              new[] { "discard" }, Array.Empty<string>(),
+              new() { ["discard"] = P("boolean", "Explicitly discard unsaved changes (default false).") }),
 
             T("help",
               "Detailed reference for a topic, when the concise tool descriptions are not enough. Call it whenever the semantics " +
@@ -1165,17 +1255,17 @@ public static class McpHost
               Array.Empty<string>(), Array.Empty<string>(), new()),
 
             T("exit",
-              "Quit the application. mode: 'save' or 'discard' (default 'discard'). " +
-              "Ends the session and stops the MCP/TCP servers; do not expect further calls to succeed. " +
-              "Unsaved-changes dialog is bypassed.",
+              "Quit the application. mode: 'save' or 'discard'. If the model has unsaved changes, mode is required " +
+              "explicitly; save uses the existing in-place file only, so save-as first for a newly created model. " +
+              "Ends the session and stops the MCP/TCP servers; do not expect further calls to succeed.",
               new[] { "mode" }, Array.Empty<string>(),
-              new() { ["mode"] = EnumSchema("Whether to save before quitting.", "save", "discard") }),
+              new() { ["mode"] = EnumSchema("Whether to save before quitting; required when unsaved changes exist.", "save", "discard") }),
 
             T("batch",
               "Run several operations sequentially in one call. operations is an array of {method, arguments}: method is " +
               "any tool name (including help), and arguments is an OBJECT of named arguments using exactly the same keys as " +
-              "that tool's inputSchema (e.g. {\"method\":\"enter\",\"arguments\":{\"section\":\"Face\",\"category\":\"Irises\"}}, " +
-              "{\"method\":\"hair_group_add\",\"arguments\":{\"category\":\"Front\",\"from\":\"look/fringe\",\"name\":\"Bangs\"}}). " +
+              "that tool's inputSchema (e.g. {\"method\":\"enter\",\"arguments\":{\"section\":\"Face\",\"category\":\"Eyes\"}}; " +
+              "use the exact category returned by categories on the running editor build). " +
               "Positional arrays are NOT supported: an array in `arguments` is rejected, an unknown key or a missing required " +
               "argument is an error, so a call can never silently land on the wrong parameter. Array-valued arguments (e.g. " +
               "preset_preview_list indexes) are passed as JSON arrays inside `arguments`. " +

@@ -20,15 +20,18 @@ public static class CommandServer
 
     private static TcpListener _listener;
     private static volatile bool _running;
+    private static int _activeConnections;
 
     public static void Start()
     {
         if (!ServerSettings.Enabled) { PluginLog.LogInfo("command server: disabled"); return; }
         if (!ServerSettings.TryParse(ServerSettings.TcpAddress, out var host, out var port))
         { PluginLog.LogError($"command server: bad address '{ServerSettings.TcpAddress}'"); return; }
+        if (!ServerSettings.IsLoopbackBinding(ServerSettings.TcpAddress, out _, out _))
+        { PluginLog.LogError("command server: refusing to start on a non-loopback address"); return; }
         try
         {
-            var ip = ResolveHost(host);
+            var ip = ResolveLoopbackHost(host);
             _listener = new TcpListener(ip, port);
             _listener.Start();
             _running = true;
@@ -47,11 +50,14 @@ public static class CommandServer
 
     public static void Restart() { Stop(); Start(); }
 
-    private static IPAddress ResolveHost(string host)
+    private static IPAddress ResolveLoopbackHost(string host)
     {
-        if (IPAddress.TryParse(host, out var ip)) return ip;
+        if (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip)) return ip;
         var addrs = Dns.GetHostAddresses(host);
-        return addrs.Length > 0 ? addrs[0] : IPAddress.Loopback;
+        var loopback = addrs.FirstOrDefault(IPAddress.IsLoopback);
+        if (loopback == null || addrs.Any(addr => !IPAddress.IsLoopback(addr)))
+            throw new InvalidOperationException($"host '{host}' does not resolve only to loopback addresses");
+        return loopback;
     }
 
     public static void Tick() => CommandDispatcher.Tick();
@@ -63,7 +69,17 @@ public static class CommandServer
             try
             {
                 var client = listener.AcceptTcpClient();
-                new Thread(() => ClientLoop(client)) { IsBackground = true }.Start();
+                if (Interlocked.Increment(ref _activeConnections) > ServerSettings.MaxTcpConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    try { client.Close(); } catch { }
+                    continue;
+                }
+                new Thread(() =>
+                {
+                    try { ClientLoop(client); }
+                    finally { Interlocked.Decrement(ref _activeConnections); }
+                }) { IsBackground = true }.Start();
             }
             catch (Exception e) { if (_running) PluginLog.LogError($"accept: {e.Message}"); else break; }
         }
@@ -73,14 +89,37 @@ public static class CommandServer
     {
         try
         {
+            if (client.Client.RemoteEndPoint is IPEndPoint remote && !IPAddress.IsLoopback(remote.Address))
+            { try { client.Close(); } catch { } return; }
             using var stream = client.GetStream();
             using var reader = new StreamReader(stream, Encoding.UTF8);
             using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-            string line;
-            while ((line = reader.ReadLine()) != null)
+            bool authenticated = !ServerSettings.RequireAuth;
+            while (true)
             {
+                var line = ReadLineLimited(reader, ServerSettings.MaxTcpLineChars, out var tooLong);
+                if (line == null) break;
+                if (tooLong)
+                {
+                    writer.WriteLine(SimpleError("line too long"));
+                    break;
+                }
                 var clean = Clean(line);
                 if (clean.Length == 0) continue;
+                if (!authenticated)
+                {
+                    var authTokens = Tokenize(clean);
+                    if (authTokens.Count == 2
+                        && string.Equals(authTokens[0], "auth", StringComparison.OrdinalIgnoreCase)
+                        && ServerSettings.TokenEquals(authTokens[1]))
+                    {
+                        authenticated = true;
+                        writer.WriteLine(MiniJson.Serialize(new Dictionary<string, object> { ["ok"] = true, ["result"] = "authenticated" }, false));
+                        continue;
+                    }
+                    writer.WriteLine(SimpleError("authentication required"));
+                    break;
+                }
                 writer.WriteLine(clean[0] == '{' ? JsonRpc(clean)
                                  : clean[0] == '[' ? Batch(clean)
                                  : Text(clean));
@@ -89,6 +128,35 @@ public static class CommandServer
         catch (Exception e) { PluginLog.LogError($"client: {e.Message}"); }
         finally { try { client.Close(); } catch { } }
     }
+
+    private static string ReadLineLimited(StreamReader reader, int maxChars, out bool tooLong)
+    {
+        tooLong = false;
+        var sb = new StringBuilder();
+        bool sawAny = false;
+        while (true)
+        {
+            var value = reader.Read();
+            if (value < 0) return sawAny ? sb.ToString() : null;
+            sawAny = true;
+            var c = (char)value;
+            if (c == '\n') return sb.ToString();
+            if (c == '\r')
+            {
+                if (reader.Peek() == '\n') reader.Read();
+                return sb.ToString();
+            }
+            if (sb.Length >= maxChars)
+            {
+                tooLong = true;
+                return "";
+            }
+            sb.Append(c);
+        }
+    }
+
+    private static string SimpleError(string error) =>
+        MiniJson.Serialize(new Dictionary<string, object> { ["ok"] = false, ["error"] = error }, false);
 
     private static string Clean(string line)
     {

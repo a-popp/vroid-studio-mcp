@@ -212,7 +212,7 @@ public static class CustomItemHandlers
         if (saveArg != null
             && !ArgParse.Flag(saveArg, "save", out save, out var saveArgError, ("true", true), ("false", false)))
         { ctx.Error = $"export_custom_preset: {saveArgError}"; yield break; }
-        bool overwrite = true;
+        bool overwrite = false;
         var overwriteArg = CommandUtil.Arg(ctx, 5);
         if (overwriteArg != null
             && !ArgParse.Flag(overwriteArg, "overwrite", out overwrite, out var overwriteError, ("true", true), ("false", false)))

@@ -258,8 +258,12 @@ pre-armed-answer state (see [`quirks.md`](quirks.md) §Hair).
 `BepInEx AddComponent<VroidTicker>` + public `Update`, shared `CommandDispatcher`):
 
 - TCP `127.0.0.1:17890` — request string → JSON string; strings with `{` are treated as JSON-RPC 2.0.
-  Convenient via `telnet`/`nc`.
-- MCP (Streamable HTTP) `http://127.0.0.1:17891/mcp` — `initialize`/`tools/list`/`tools/call`.
+  The first line must be `auth <machine-local token>` when `require_auth` is on (the default).
+  Convenient via `telnet`/`nc` after that handshake.
+- MCP (Streamable HTTP) `http://127.0.0.1:17891/mcp` — `initialize`/`tools/list`/`tools/call`, with
+  `Authorization: Bearer <machine-local token>` by default. Both services are loopback-only; MCP also
+  enforces Host, exact-origin/CORS, body-size, and connection guards. See `external-api.md` for the
+  client-facing security contract.
 
 Methods (text and MCP tools): `state`, `sections`, `open <path>`, `create <female|male>` (new
 character from a template; `MainViewModel.InitializeCurrentFileAndMoveToEditRoot`, only from the start
@@ -268,9 +272,10 @@ screen), `categories <section>` → `{section, categories:[...]}` (switching the
 `set_param <section> <tab> <index> <value>`, `presets <section> <tab>` → `[{index,name}]`,
 `preset_preview_list <section> <tab> <idx,idx,...> [mode]`,
 `preset_preview_range <section> <tab> <start> [count] [mode]` (`mode` includes `b64`),
-`select_preset <section> <tab> <idx> [params]` (idx 0 = clear; `params=true` adds a payload
-of parameters, like `enter`), `camera …`, `screenshot`, `save`,
-`main_menu`, `exit save|discard`, `test <name> <path>`.
+`select_preset <section> <tab> <idx> [params]` (the Clear slot is marked by kind, not a fixed id;
+`params=true` adds a payload of parameters, like `enter`), `camera …`, `screenshot`,
+`save [path] [overwrite=true|false]`, `main_menu [discard=true|false]`, `exit [save|discard]`,
+`test <name> <path>`.
 
 Dev commands (**TCP only**, not exposed in MCP, the client doesn't know about them): `labels` (re-read
 overlay, `{dir,count,files}`), `label_set <section> <tab> <idx|resourceName> <text>`,
