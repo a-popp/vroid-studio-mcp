@@ -77,6 +77,12 @@ public sealed class CustomItemTest : VroidTest
         hair["import_applied"] = import.Result is Dictionary<string, object> ira && ira["applied"] is bool ap && ap;
         hair["count_delta"] = CustomItemsCount(hairSelector, "Back") - hairBefore;
 
+        var firstStockAll = Presets.Entries(hairSelector, "Back", "all").FirstOrDefault(e => e.Kind != "custom");
+        var firstStockFiltered = Presets.Entries(hairSelector, "Back", "presets").FirstOrDefault();
+        hair["filtered_ids_stable"] = firstStockAll != null && firstStockFiltered != null
+                                      && firstStockAll.Id == firstStockFiltered.Id
+                                      && firstStockAll.Name == firstStockFiltered.Name;
+
         // Delete the imported copy and the created base item; the library must be back to its size.
         int notify = CustomItemSignals.NotifyVersion;
         bool deletedCopy = imported != null && CustomItems.TryDelete(imported.Option, out _);
@@ -129,7 +135,7 @@ public sealed class CustomItemTest : VroidTest
 
         bool ok = Bool(hair, "created") && Bool(hair, "exported") && Bool(hair, "imported")
                   && Bool(hair, "renamed") && !Bool(hair, "import_applied") && (int)hair["count_delta"] == 2
-                  && Bool(hair, "deleted") && Bool(hair, "restored_count")
+                  && Bool(hair, "filtered_ids_stable") && Bool(hair, "deleted") && Bool(hair, "restored_count")
                   && (!outfit.ContainsKey("imported")
                       || (Bool(outfit, "exported") && Bool(outfit, "imported") && Bool(outfit, "renamed") && Bool(outfit, "deleted")));
         WriteResult("customitemtest_result.json", new Dictionary<string, object>

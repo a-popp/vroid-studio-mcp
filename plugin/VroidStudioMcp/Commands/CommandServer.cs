@@ -12,7 +12,7 @@ namespace VroidStudioMcp;
 
 /// <summary>
 /// TCP front for CommandDispatcher on 127.0.0.1:17890. A line starting with '{' is treated as
-/// JSON-RPC 2.0 (params = array); any other line is a plain text command ("enter Face "Irises"").
+/// JSON-RPC 2.0 (params = array), '[' as a sequential batch, and any other line as a plain text command.
 /// </summary>
 public static class CommandServer
 {

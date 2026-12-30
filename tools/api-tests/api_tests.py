@@ -820,6 +820,9 @@ class Harness:
             ("batch.unknown", "batch", {"operations": [{"method": "nope"}]}, False),
             ("batch.positional", "batch", {"operations": [{"method": "enter", "arguments": ["Face", eye]}]}, False),
             ("batch.unknown-arg", "batch", {"operations": [{"method": "enter", "arguments": {"section": "Face", "category": eye, "bogus": 1}}]}, False),
+            ("batch.camera-unknown-arg", "batch", {"operations": [{"method": "camera", "arguments": {"action": "reset", "bogus": 1}}]}, False),
+            ("batch.screenshot-unknown-arg", "batch", {"operations": [{"method": "screenshot", "arguments": {"mode": "inline", "bogus": 1}}]}, False),
+            ("batch.preview-unknown-arg", "batch", {"operations": [{"method": "preset_preview_range", "arguments": {"section": "Face", "category": eye, "bogus": 1}}]}, False),
             ("batch.missing-required", "batch", {"operations": [{"method": "enter", "arguments": {"section": "Face"}}]}, False),
             # read-only tools: extra/odd arguments must be tolerated, not error
             ("state.extra", "state", {"x": 1}, False),
@@ -840,6 +843,9 @@ class Harness:
                 ("batch.unknown", [{"method": "nope"}], "unknown method"),
                 ("batch.positional", [{"method": "enter", "arguments": ["Face", eye]}], "positional args are not supported"),
                 ("batch.unknown-arg", [{"method": "enter", "arguments": {"section": "Face", "category": eye, "bogus": 1}}], "unknown argument"),
+                ("batch.camera-unknown-arg", [{"method": "camera", "arguments": {"action": "reset", "bogus": 1}}], "unknown argument"),
+                ("batch.screenshot-unknown-arg", [{"method": "screenshot", "arguments": {"mode": "inline", "bogus": 1}}], "unknown argument"),
+                ("batch.preview-unknown-arg", [{"method": "preset_preview_range", "arguments": {"section": "Face", "category": eye, "bogus": 1}}], "unknown argument"),
                 ("batch.missing-required", [{"method": "enter", "arguments": {"section": "Face"}}], "missing required argument")):
             try:
                 err, text = self.tool_text("batch", {"operations": ops})
@@ -869,7 +875,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tcp", default=DEFAULT_TCP)
     ap.add_argument("--mcp", default=DEFAULT_MCP)
-    ap.add_argument("--model", default=None, help=".vroid path for the render suite (required; '' to skip)")
+    ap.add_argument("--model", default=None, help=".vroid path for model-dependent suites (required; '' to skip them)")
     ap.add_argument("--suite", action="append", choices=list(Harness.SUITES), help="run only these suites (repeatable)")
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("--token", default=os.environ.get("VROID_MCP_TOKEN"), help="bearer token (or VROID_MCP_TOKEN)")
@@ -883,7 +889,7 @@ def main():
         return 0
 
     if args.model is None:
-        print("--model is required (a .vroid path; pass '' to skip the render suite)", file=sys.stderr)
+        print("--model is required (a .vroid path; pass '' to skip model-dependent suites)", file=sys.stderr)
         return 2
     if not args.token:
         print("--token or VROID_MCP_TOKEN is required when the hardened server uses its default authentication", file=sys.stderr)

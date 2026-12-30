@@ -33,6 +33,7 @@ public static class TestRunner
         ["pathtest"] = () => new PathTest(),
         ["apitest"] = () => new ApiTest(),
         ["colorparse"] = () => new ColorParseTest(),
+        ["argparsetest"] = () => new ArgParseTest(),
         ["camstate"] = () => new CameraStateTest(),
         ["hairglobal"] = () => new HairGlobalColorTest(),
         ["hairclear"] = () => new HairClearTest(),

@@ -3,7 +3,7 @@
 #
 #   tools/package-release.sh [version]
 #
-# With no argument the version is read from [BepInPlugin] in plugin/VroidStudioMcp/Plugin.cs.
+# With no argument the version is read from plugin/VroidStudioMcp/Runtime/BuildInfo.cs.
 # Output: dist/vroid-studio-mcp-<version>.zip
 #
 # The archive ships only the plugin and our own data/docs; the app and BepInEx are prerequisites

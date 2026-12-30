@@ -17,7 +17,7 @@ browser origin you do not control.
 - The token is generated locally when absent, stored in the BepInEx plugin configuration, never
   logged, and never returned by the API.
 - HTTP Host validation is enabled as a DNS-rebinding defence.
-- Browser requests carrying an `Origin` are rejected unless that exact origin is present in
+- Browser requests carrying an `Origin` are rejected unless that origin matches an entry in
   `allowed_origins`; there is no wildcard CORS and `null` is not accepted.
 - Request body, raw-protocol line length, and concurrent connection limits are enforced.
 - Save-as is limited to `.vroid`, overwriting another existing file requires explicit
@@ -46,14 +46,16 @@ not recommended and does not disable the loopback, Host, or Origin protections.
 
 ## Reporting
 
-This is a small community fork. Before public disclosure, report vulnerabilities privately to the
-repository maintainer through the contact/channel listed on the fork's GitHub repository. Include
-reproduction steps, affected version/commit, whether VRoid Studio was running, and whether
-authentication or non-default listener settings were involved. Do not include real bearer tokens,
-private model files, or personally identifying information.
+This is a small community fork. Before public disclosure, use GitHub's private vulnerability reporting
+flow if it is enabled for the repository: <https://github.com/a-popp/vroid-studio-mcp/security/advisories/new>.
+If that flow is unavailable, open only a minimal public issue asking for a private contact channel;
+do not publish reproduction details. In either case include reproduction steps, affected version/commit,
+whether VRoid Studio was running, and whether authentication or non-default listener settings were
+involved. Do not include real bearer tokens, private model files, or personally identifying information.
 
 ## Supply-chain notes
 
 Release archives contain only this plugin, its data overlays, documentation, and license. VRoid
-Studio and BepInEx are not included. BepInEx should be obtained from its official build source and
-verified before installation when a hash is documented by the release or setup helper.
+Studio and BepInEx are not included. BepInEx should be obtained from its official build source. The
+Windows x64 BepInEx 6.0.0-be.788 archive used by the setup helper has SHA-256
+`f4cc496bd098a0df4164b81e3737297707f13a47c2478dba2f60eefab784817a`; verify it before installation.

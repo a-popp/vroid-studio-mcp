@@ -16,9 +16,10 @@ re-dumped (`Il2CppDumper`), since RVAs change.
 | Mod loader | BepInEx **6.0.0-be.788** (`Unity.IL2CPP`) |
 | Plugin runtime | .NET 6 (`BasePlugin` from `BepInEx.Unity.IL2CPP`) |
 
-The plugin is host-agnostic: the same sources build and run on Windows (native) and under Wine on
-Linux (Wine 11.18 in this build), and, with a separate BepInEx/Il2CppInterop stack, on macOS arm64
-(see [`macos.md`](macos.md)). Only path handling is host-dependent (§14).
+The managed plugin code is intentionally portable, but the supported release target of this fork is
+native Windows. Upstream also documented Linux/Wine operation (Wine 11.18 in that environment) and a
+research-only native macOS arm64 stack (see [`macos.md`](macos.md)). Those non-Windows paths are not
+revalidated release targets here. Path handling is the main host-dependent layer (§14).
 
 Main assemblies (namespaces):
 
@@ -257,36 +258,45 @@ pre-armed-answer state (see [`quirks.md`](quirks.md) §Hair).
 **Command servers** (both processed on the main thread via the ticker
 `BepInEx AddComponent<VroidTicker>` + public `Update`, shared `CommandDispatcher`):
 
-- TCP `127.0.0.1:17890` — request string → JSON string; strings with `{` are treated as JSON-RPC 2.0.
-  The first line must be `auth <machine-local token>` when `require_auth` is on (the default).
-  Convenient via `telnet`/`nc` after that handshake.
-- MCP (Streamable HTTP) `http://127.0.0.1:17891/mcp` — `initialize`/`tools/list`/`tools/call`, with
+- TCP `127.0.0.1:17890` — request string → JSON string. After authentication, a line starting with
+  `{` is treated as JSON-RPC 2.0, a line starting with `[` as a sequential batch, and any other line as
+  whitespace-separated text. The first line must be `auth <machine-local token>` when `require_auth` is
+  on (the default). Convenient via `telnet`/`nc` after that handshake.
+- MCP (Streamable HTTP) `http://127.0.0.1:17891/mcp/` — `initialize`/`tools/list`/`tools/call`, with
   `Authorization: Bearer <machine-local token>` by default. Both services are loopback-only; MCP also
   enforces Host, exact-origin/CORS, body-size, and connection guards. See `external-api.md` for the
   client-facing security contract.
 
-Methods (text and MCP tools): `state`, `sections`, `open <path>`, `create <female|male>` (new
+Shared editing commands (raw positional syntax shown; MCP exposes these operations as named-schema
+tools, except raw-only `test`): `state`, `sections`, `open <path>`, `create <female|male>` (new
 character from a template; `MainViewModel.InitializeCurrentFileAndMoveToEditRoot`, only from the start
 screen), `categories <section>` → `{section, categories:[...]}` (switching the section is a side effect,
 `section` returns it), `enter <section> <tab>` (a single list of parameters: numbers + colors),
-`set_param <section> <tab> <index> <value>`, `presets <section> <tab>` → `[{index,name}]`,
+`set_param <section> <tab> <path|label|key|index> <value>`, `presets <section> <tab>` → `[{id,index,name,kind,selected}]`,
 `preset_preview_list <section> <tab> <idx,idx,...> [mode]`,
 `preset_preview_range <section> <tab> <start> [count] [mode]` (`mode` includes `b64`),
 `select_preset <section> <tab> <idx> [params]` (the Clear slot is marked by kind, not a fixed id;
-`params=true` adds a payload of parameters, like `enter`), `camera …`, `screenshot`,
+`params=true` adds a payload of parameters, like `enter`), `create_custom_preset <section> <tab> <name>`,
+`import_custom_preset <section> <tab> <path> [name] [wear=now|later]`,
+`export_custom_preset <section> <tab> <idx> <path> [save=true|false] [overwrite=true|false]`, `camera …`, `screenshot`,
 `save [path] [overwrite=true|false]`, `main_menu [discard=true|false]`, `exit [save|discard]`,
-`test <name> <path>`.
+`test <name> <path>`. MCP additionally exposes the meta-tools `help` and `status` (`status` is answered
+outside the queue). `batch` is a transport-level sequencing surface: an MCP tool with named operation
+arguments, or a JSON array on the raw protocol.
 
-Dev commands (**TCP only**, not exposed in MCP, the client doesn't know about them): `labels` (re-read
-overlay, `{dir,count,files}`), `label_set <section> <tab> <idx|resourceName> <text>`,
+Dev commands (**TCP only**, not exposed as ordinary MCP tools): `labels` (re-read overlay,
+`{dir,count,files}`), `label_set <section> <tab> <idx|resourceName> <text>`,
 `presets_full <section> <tab>` (like `presets`, but with `resourceName`/`itemId` — for the VLM harness),
 `haircustom list <section> <tab>` / `select <section> <tab> <index>` / `create <section> <tab>` /
 `save|saveasnew <section> <tab> <index>` / `import <section> <tab> <path> [name] [wear=now|later]` /
 `export <section> <tab> <index> <path> [save=true|false] [overwrite=true|false]` /
-`rename <section> <tab> <index> <name>` /
-`tab <section> <tab> <presets|custom>` (saved custom presets of a category's Custom sub-tab — see §12),
-Base64 previews for the VLM harness are served by the public `preset_preview_range … b64` (inline in JSON,
-without writing files; count ≤ 12).
+`rename <section> <tab> <index> <name>` / `tab <section> <tab> <presets|custom>`,
+`settingsprobe`/`settingsdump`/`settingsstate`/`settingstoggle`/`settingsedit`,
+`i18ndump`/`i18nreload`/`i18nlang`, `renderprobe`/`rendermaasa`/`renderscale`, `hook`/`unhook`/`hooks`,
+`memstat`/`memclear`/`memgc`, and raw `uiscreenshot`. The public custom-item MCP tools are
+`create_custom_preset`, `import_custom_preset`, and `export_custom_preset`; they are documented in
+`external-api.md`. Base64 previews for the VLM harness are served by the public
+`preset_preview_range … b64` (inline in JSON, without writing files; count ≤ 12).
 
 General debug command (domain-independent): `hook <Full.Type.Name> <Method>` / `unhook …` / `hooks` —
 attaches the same method logger to arbitrary engine methods at runtime, so unknown call paths can be
@@ -300,10 +310,11 @@ a wrapper `{"labels": {...}}` is allowed). Files are merged in ascending name or
 Linux conf.d), the last one wins; `label_set` (addressing by index or resourceName) writes
 `99-user.json`, an empty `text` — a tombstone. `labels` re-reads the directory.
 
-**VLM labeling of labels** (`tools/vlm-labeler/`): a standalone .NET console, talks over TCP
-JSON-RPC (`presets_full` → `preset_preview_range … b64`) for unlabeled presets, sends the previews to an
-OpenAI-compatible vision API and writes the result to a per-category file
-`labels/10-<section>-<category>.json` (prefix `10` — curated/`99-user` override it). VLM —
+**VLM labeling of labels** (`tools/vlm-labeler/`): a standalone .NET console, talks over authenticated
+TCP JSON-RPC (`presets_full` → `preset_preview_range … b64`) for unlabeled presets, sends the previews to
+an OpenAI-compatible vision API and writes the result to a per-category file
+`labels/10-<section>-<category>.json` (prefix `10` — curated/`99-user` override it). Pass the machine-local
+credential with `--token` or the `VROID_MCP_TOKEN` environment variable; it is never printed. VLM —
 single-threaded; the source of truth for automatic labels is these files.
 
 Screenshots are saved in variants: `screenshot.png` (canonical), `screenshot_raw.png`,
@@ -347,13 +358,14 @@ Screenshots are saved in variants: `screenshot.png` (canonical), `screenshot_raw
 # 1. Install BepInEx into the app directory and launch the app once so that
 #    BepInEx generates <app>/BepInEx/interop/*.dll:
 #      Windows        -> launch VRoidStudio.exe
-#      Linux/macOS    -> wine VRoidStudio.exe
+#      Linux Wine     -> wine VRoidStudio.exe
 
 # 2. Build the plugin (BepInEx references come from the app directory, GameDir, default run/game):
 dotnet build plugin/VroidStudioMcp/VroidStudioMcp.csproj -c Release -p:GameDir=<app>
 
 # 3. Deploy:
 cp plugin/VroidStudioMcp/bin/Release/VroidStudioMcp.dll <app>/BepInEx/plugins/
+cp -r data/i18n data/labels <app>/
 ```
 
 Useful utilities:
@@ -432,14 +444,18 @@ The stock settings dialog (account icon → Settings) is an XAML/Mux tree, not u
   are **not** copied on `Instantiate`, so the clone is "clean".
 - **UI screenshot:** the regular `screenshot` takes the RT of the 3D camera `NormalLayerCamera` (preview without UI,
   size-resilient; if absent — a crop of the center of `MainCamera`). The full window frame (with UI) is given by
-  `ScreenCapture.CaptureScreenshotIntoRenderTexture` (in Wine/DXVK — with a Y flip). The dev command
-  `uiscreenshot [inline|file|both]` (TCP only) returns base64/the file `ui_screenshot.png`.
+  `ScreenCapture.CaptureScreenshotIntoRenderTexture` (in Wine/DXVK — with a Y flip). The raw dev command
+  `uiscreenshot [inline|file|both]` returns base64/the file `ui_screenshot.png`. The MCP spelling is
+  `ui_screenshot`; it is hidden/rejected unless `dev_tools=true`.
 
-**Service config:** a separate JSON `BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`
-(`{enabled,tcp,mcp}`), not via Unity settings. Stock settings are fixed XML schemas
-(`VRoidStudio.Application.UserPreferences.ApplicationPreferences` + `VRoid.UI.EditorOption.Preference`,
-all fields `[XmlElement]`), and they cannot be extended with plugin fields without rebuilding the app; a separate
-file is more correct and does not conflict with their saving.
+**Service config:** a separate JSON `BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`, not via
+Unity settings. Current keys are `enabled`, `tcp`, `mcp`, `require_auth`, `auth_token`, `allowed_origins`,
+`max_request_body_bytes`, `max_tcp_line_chars`, `max_http_connections`, `max_tcp_connections`, `dev_tools`,
+`param_trace`, `dump_artifacts`, `dialog_trace`, `max_batch_ops`, `msaa_samples`, `aniso_filtering`, and
+`render_scale`. The in-app dialog edits only `enabled`, `tcp`, and `mcp`; it does not expose the token.
+Stock settings are fixed XML schemas (`VRoidStudio.Application.UserPreferences.ApplicationPreferences` +
+`VRoid.UI.EditorOption.Preference`, all fields `[XmlElement]`), and they cannot be extended with plugin fields
+without rebuilding the app; a separate file is more correct and does not conflict with their saving.
 
 ## 14. Host ↔ app paths (Wine)
 
@@ -457,8 +473,8 @@ operations transparent, `CommandDispatcher` accepts both host-POSIX (`/home/...`
 - Fallback without the API — the heuristic "`Z:` = host root" (`/x` ⇄ `Z:\x`).
 - Implementation: `Runtime/WinePaths.cs`; check — `test pathtest`.
 - The MCP client and the app must be on the same machine: `initialize.instructions` report the style of
-  host paths (Wine → POSIX, otherwise Windows). A remote client is formally possible (the address is configurable),
-  but the paths diverge and file commands are meaningless — this is not supported.
+  host paths (Wine → POSIX, otherwise Windows). In this fork non-loopback listener configuration is refused,
+  so remote clients are not merely unsupported — the service is deliberately not exposed to them.
 
 ## 15. VRM export (not implemented)
 

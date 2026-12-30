@@ -23,6 +23,16 @@ public sealed class RpcClient : IDisposable
         _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
     }
 
+    public void Authenticate(string credential)
+    {
+        if (string.IsNullOrWhiteSpace(credential)) return;
+        _writer.WriteLine("auth " + credential.Trim());
+        var line = _reader.ReadLine() ?? throw new IOException("command server closed the connection during authentication");
+        using var doc = JsonDocument.Parse(line);
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
+            throw new RpcException("command server authentication failed");
+    }
+
     public JsonElement Call(string method, params object[] args)
     {
         var id = ++_id;
@@ -30,9 +40,14 @@ public sealed class RpcClient : IDisposable
         var line = _reader.ReadLine() ?? throw new IOException("command server closed the connection");
         using var doc = JsonDocument.Parse(line);
         var root = doc.RootElement;
+        if (root.TryGetProperty("ok", out var simpleOk) && simpleOk.ValueKind == JsonValueKind.False)
+        {
+            var simpleMessage = root.TryGetProperty("error", out var simpleError) ? simpleError.ToString() : "command failed";
+            throw new RpcException($"{method}: {simpleMessage}");
+        }
         if (root.TryGetProperty("error", out var error))
         {
-            var message = error.TryGetProperty("message", out var m) ? m.GetString() : error.ToString();
+            var message = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var m) ? m.GetString() : error.ToString();
             throw new RpcException($"{method}: {message}");
         }
         return root.GetProperty("result").Clone();

@@ -22,6 +22,8 @@ plugin/VroidStudioMcp/
     DialogTrace.cs          // debug trace of every engine dialog (un-intercepted windows → dialog_trace.log)
     PresetLabels.cs         // overlay of preset labels (labels/*.json → resourceName→label)
     ServerSettings.cs       // config of loopback addresses/auth/limits/flags + live restart
+    RenderQuality.cs        // preview RT recreation for MSAA/SSAA/aniso settings
+    WindowBackground.cs     // minimized-window vsync/frame-rate workaround
     BuildInfo.cs            // canonical plugin version constant
     WinePaths.cs            // host↔app path translation (Wine)
     InteropLogFilter.cs     // log filter for Il2CppInterop ("Failed to init ... backend")
@@ -38,6 +40,7 @@ plugin/VroidStudioMcp/
     Colors.cs               // color registry, universal setter
     Camera.cs               // AvatarCameraPosition + region and angle presets (frame)
     Screenshot.cs           // 3D-viewport RT (NormalLayerCamera), PNG, ShotHash
+    Thumbnails.cs           // engine thumbnail/preset-preview capture helpers
     Files.cs                // Open/Save/QuitClean + dirty flag/current model path
     Catalog.cs              // catalog dumps (dump_artifacts)
     MessagesI18n.cs         // overlay for engine string substitution + message table dump
@@ -56,20 +59,22 @@ plugin/VroidStudioMcp/
       CustomItemHandlers.cs // import_custom_preset/export_custom_preset
       ParamHandlers.cs      // set_param
       CameraHandlers.cs     // camera
+      RenderHandlers.cs     // renderprobe/rendermaasa/renderscale developer probes
       ScreenshotHandlers.cs // screenshot/ui_screenshot
       LabelHandlers.cs      // labels/label_set
       I18nHandlers.cs       // i18ndump/i18nreload/i18nlang
       SettingsHandlers.cs   // settingsprobe/dump/state/toggle/edit
       DebugHandlers.cs      // hook/unhook/hooks (runtime method logger)
   MCP/
-    McpHost.cs              // authenticated loopback Streamable HTTP JSON-RPC (127.0.0.1:17891/mcp)
+    McpHost.cs              // authenticated loopback Streamable HTTP JSON-RPC (127.0.0.1:17891/mcp/)
   Tests/                    // one file per test; they call Editor + the shared harness
     VroidTest.cs            // base: Open/SwitchSection/EnterCategory/WaitUntil/Pause/Settle/Shot/Report
     TestRunner.cs           // drives the test iterator (one step per frame), name→factory registry
     TestSupport.cs          // test-only helpers over internal VMs (not part of the production Editor facade)
     SelfTest, ScopeTest, CatTest, CatWalk, PresetTest, PresetWalk, ParamWalk, ColorTests,
     BaseHairTest, EyeTest, CameraTests, IconTest, ExitTest, LabelTest, CreateTest, PreviewTest,
-    RenderChangeTest, SidebarTest, ...
+    RenderChangeTest, SidebarTest, ThumbnailDirectTest, CustomItemTest, CustomCollectionTest, ArgParseTest,
+    EnumerationTest, ...
 ```
 
 ## Principles
@@ -99,22 +104,25 @@ plugin/VroidStudioMcp/
 ## Tests
 
 Tests are linear coroutines (their own driver, without Unity coroutines: `StartCoroutine` waits
-for the Il2Cpp enumerator). A test describes a sequence, the base steps it one step per frame on
-the main thread and calls `QuitClean` when done.
+for the Il2Cpp enumerator). A test describes a sequence, the runner steps it one frame at a time on
+the main thread, and the test itself decides whether to leave the app open or explicitly quit.
 
 ```csharp
-public sealed class BaseHairTest : VroidTest
+public sealed class ExampleRenderTest : VroidTest
 {
     protected override IEnumerator Run()
     {
         yield return Open();
-        yield return SwitchSection("HairEditor");
-        yield return EnterCategory("HairEditor", "Overall Hair");
-        var before = Shot();
-        Signals.Arm();
-        Invoke(clear, "ClearTransferableGroup");
-        yield return Settle(1.5f);
-        Report("basehair", Shot() != before, ...);
+        var enter = CommandDispatcher.TestContext("enter", "Face", "Face Sets", "keep");
+        yield return CommandDispatcher.TestEnter(enter);
+        yield return StableShot();
+        var before = Stable;
+
+        var set = CommandDispatcher.TestContext(
+            "set_param", "Face", "Face Sets", "Face/Face Sets/Eye Size X", "1.0");
+        yield return CommandDispatcher.TestSetParam(set);
+        yield return StableShot();
+        Report("example-render", set.Error == null && Stable != before, set.Error);
     }
 }
 ```

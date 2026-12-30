@@ -2,22 +2,27 @@
 
 ![vroid-studio-mcp promo](docs/media/promo.gif)
 
-`vroid-studio-mcp` is an adapter between **VRoid Studio 2.14.0** and AI agents. It lets an MCP client
+`vroid-studio-mcp` is an adapter between the **VRoid Studio 2.14.0 / Unity 6000.0.62f1 editor** and AI agents. It lets an MCP client
 (Claude Desktop, OpenCode, …) create and edit characters in the real editor: pick presets, move
 sliders, change colors, frame the camera, inspect the result, and save — all under the agent's
 control, while you keep working in VRoid Studio as usual.
 
-This repository is a security-hardened fork of
+This repository is the security-hardened fork maintained at
+[`a-popp/vroid-studio-mcp`](https://github.com/a-popp/vroid-studio-mcp), derived from
 [`brainrom/vroid-studio-mcp`](https://github.com/brainrom/vroid-studio-mcp). The fork preserves the
 upstream editor-automation surface while changing the local transport default to authenticated,
-loopback-only operation. See [SECURITY.md](SECURITY.md) and the migration notes in
-[docs/external-api.md](docs/external-api.md) before updating existing clients.
+loopback-only operation. The reverse-engineered hook map is build-specific: do not assume later VRoid
+Studio versions are compatible until their assemblies have been re-dumped and the runtime suites pass.
+See [SECURITY.md](SECURITY.md) and the migration notes in [docs/external-api.md](docs/external-api.md)
+before updating existing clients. The BepInEx plugin GUID and configuration filename retain the upstream
+`com.kokokoshka.vroidstudiomcp` identifier for compatibility; that identifier is not a statement of
+current maintenance.
 
 ## Features
 
 - **Character creation and editing** — create or open a character, let the agent build it, and save
   it (`.vroid`).
-- **Full editor control** — work through the editor as a person would: sections (`Face`,
+- **Structured editor control** — work through the supported editing surface: sections (`Face`,
   `Hairstyle`, `Body`, `Outfit`), categories, presets, and individual sliders/colors.
 - **Live visual feedback** — the agent receives rendered previews of the model and preset
   thumbnails, so it decides by looking instead of guessing.
@@ -33,18 +38,24 @@ loopback-only operation. See [SECURITY.md](SECURITY.md) and the migration notes 
 ## How it works
 
 - The plugin attaches to VRoid Studio's **own internal API** and calls it directly. It does **not**
-  simulate the mouse or keyboard and does **not** read the screen, so it is precise and reliable.
-- Because it never touches the GUI, it **keeps working while the window is in the background or
-  minimized** — start a long edit, switch to another app, and the agent keeps going.
-- **Wine is supported out of the box.** If you run VRoid Studio through Wine on Linux, paths are
-  translated in both directions automatically, so agents and scripts on your computer can just use
-  normal Linux paths for open/save — there is nothing to configure.
+  synthesize mouse/keyboard input or scrape pixels to operate controls, so it is precise and reliable.
+  Rendered frames are captured only as explicit inspection output.
+- Because editing operations do not depend on window focus or synthesized input, the plugin is designed
+  to **keep working while the window is in the background or minimized** — start a long edit, switch
+  to another app, and the agent keeps going.
+- **The inherited Linux/Wine workflow is documented.** If you run VRoid Studio through Wine on Linux,
+  paths are translated in both directions automatically, so agents and scripts on your computer can use
+  normal Linux paths for open/save. This fork's release validation was performed on native Windows;
+  treat Wine behavior as inherited upstream support rather than a freshly revalidated release target.
 
 ## Requirements
 
-- **VRoid Studio 2.14.0** (Windows, or run through Wine) — [official website](https://vroid.com/en/studio).
+- **VRoid Studio 2.14.0 for Windows** — [official website](https://vroid.com/en/studio). Native Windows
+  is this fork's validated release target; the inherited Wine workflow is documented but not a validated
+  release target here.
 - **BepInEx 6 for Unity IL2CPP** — download
-  [BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788](https://builds.bepinex.dev/projects/bepinex_be/788/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788%2B5b766a3.zip).
+  [BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788](https://builds.bepinex.dev/projects/bepinex_be/788/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.788%2B5b766a3.zip)
+  (SHA-256 `f4cc496bd098a0df4164b81e3737297707f13a47c2478dba2f60eefab784817a`).
   BepInEx bundles everything else the plugin needs.
 
 ## Installation
@@ -65,7 +76,7 @@ loopback-only operation. See [SECURITY.md](SECURITY.md) and the migration notes 
    <VRoidStudio>/BepInEx/config/BepInEx.cfg
    ```
 5. Start VRoid Studio. The plugin is now serving an authenticated MCP endpoint at
-   `http://127.0.0.1:17891/mcp`. On first run it creates a machine-local bearer credential in
+   `http://127.0.0.1:17891/mcp/`. On first run it creates a machine-local bearer credential in
    `BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json`. Do not copy that value into chat,
    logs, screenshots, or committed files.
 
@@ -93,6 +104,10 @@ credential:
 python tools/local_setup.py --game-dir "C:\Program Files (x86)\Steam\steamapps\common\VRoid Studio" --write-devin-config .
 ```
 
+For a source checkout, the same helper can also perform explicitly requested local setup steps such as
+`--install-bepinex`, `--build`, `--deploy`, `--ensure-auth`/`--rotate-auth`, and `--start`; run
+`python tools/local_setup.py --help` for exact usage. Every mutation is opt-in.
+
 The resulting ignored `.devin/mcp_config.local.json` has this shape (the real value is intentionally
 not shown here):
 
@@ -100,7 +115,7 @@ not shown here):
 {
   "mcpServers": {
     "vroid-studio-mcp": {
-      "url": "http://127.0.0.1:17891/mcp",
+      "url": "http://127.0.0.1:17891/mcp/",
       "transport": "http",
       "headers": { "Authorization": "Bearer <machine-local-token>" }
     }
@@ -125,7 +140,7 @@ are sensible; the ones you might care about:
 |---|---|---|
 | `enabled` | `true` | turn the control server on/off |
 | `require_auth` | `true` | require the machine-local bearer credential on MCP and TCP |
-| `allowed_origins` | `[]` | exact browser origins allowed by CORS; empty means no browser access |
+| `allowed_origins` | `[]` | browser origins allowed by CORS (case-insensitive exact matches); empty means no browser access |
 | `max_request_body_bytes` | `1048576` | maximum MCP JSON body size |
 | `max_tcp_line_chars` | `65536` | maximum raw-protocol line length |
 | `max_http_connections` | `32` | concurrent MCP connection limit |
@@ -135,12 +150,13 @@ are sensible; the ones you might care about:
 | `aniso_filtering` | `true` | sharper textures at an angle |
 
 `auth_token` is generated automatically when absent. Treat it as a machine-local secret. Both listener
-addresses must remain loopback; non-loopback values are refused.
+addresses must remain loopback; a non-loopback value prevents the affected listener from starting.
 
 If the preview feels slow, set `render_scale` to `1`.
 
-The address (and these toggles) can also be edited inside VRoid Studio: open **Settings** from the
-account icon and look for the **Programmatic Control (MCP)** section at the top.
+The enabled flag and listener addresses can also be edited inside VRoid Studio: open **Settings** from
+the account icon and look for the **Programmatic Control (MCP)** section at the top. Render-quality,
+developer, authentication, and limit settings remain file-only.
 
 ## Documentation for developers
 
@@ -157,16 +173,17 @@ that acts as a character artist.
 
 ## macOS
 
-macOS is **still under research** and not part of this release. On Apple Silicon it is achievable
-(the plugin itself is platform-independent), but it needs BepInEx/Il2CppInterop builds that are not
-yet part of BepInEx upstream. See [docs/macos.md](docs/macos.md).
+macOS is **not part of this release**. Upstream research notes describe a separate native Apple-Silicon
+BepInEx/Il2CppInterop stack on which the plugin was once brought up, but that stack is not included,
+standardly distributed, or revalidated by this fork. Treat macOS support as experimental research, not
+a supported installation target. See [docs/macos.md](docs/macos.md).
 
 ## AI disclosure
 
-Most of the reverse engineering and the initial implementation were produced with AI coding agents:
-**DeepSeek V4.1 Flash** running in **OpenCode**. Every AI-generated result was manually reviewed and
-verified against the running app (deterministic in-plugin tests and runtime checks); nothing was
-merged without validation.
+Most of the upstream reverse engineering and initial implementation were produced with AI coding
+agents: **DeepSeek V4.1 Flash** running in **OpenCode**. Upstream reports that AI-generated results were
+manually reviewed and verified against the running app before acceptance. Fork hardening changes are
+likewise expected to be reviewed and validated with deterministic in-plugin and external runtime tests.
 
 ## Legal
 

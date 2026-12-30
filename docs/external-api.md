@@ -7,17 +7,36 @@ and the transport details a client must respect.
 ## Transports
 
 Editor control is offered over MCP (Streamable HTTP), with a raw line protocol as a
-debugging/scripting companion. Both dispatch to the same `CommandDispatcher` on the Unity main
-thread; command and tool names are identical. Both listeners are loopback-only.
+debugging/scripting companion. Both dispatch shared editing operations to the same `CommandDispatcher`
+on the Unity main thread. The raw protocol additionally exposes development commands and MCP adds the
+`help`/`status` meta-tools, so the full surface is not identical. Both listeners are loopback-only.
 
 | Transport | Default address | Purpose | Authentication |
 |---|---|---|---|
-| MCP (Streamable HTTP) | `http://127.0.0.1:17891/mcp` | primary client interface (`initialize` / `tools/list` / `tools/call`) | `Authorization: Bearer <machine-local token>` |
+| MCP (Streamable HTTP) | `http://127.0.0.1:17891/mcp/` | primary client interface (`initialize` / `tools/list` / `tools/call`) | `Authorization: Bearer <machine-local token>` |
 | Raw line protocol | `tcp://127.0.0.1:17890` | debugging/scripting; text line or JSON-RPC 2.0 | first line: `auth <machine-local token>` |
 
-Configuration is stored in `<BepInEx>/config/com.kokokoshka.vroidstudiomcp.servers.json`; the address and
-the `dev_tools` flag are also editable from the in-app Settings dialog, section **Programmatic
-Control (MCP)**. Security-critical values are deliberately not editable in the dialog.
+Configuration is stored in `<BepInEx>/config/com.kokokoshka.vroidstudiomcp.servers.json`; only the
+enabled flag and listener addresses are editable from the in-app Settings dialog, section **Programmatic
+Control (MCP)**. `dev_tools`, security-critical values, render-quality settings, and limits are file-only.
+
+### Wire framing
+
+- MCP accepts one JSON-RPC object per HTTP POST. Top-level JSON-RPC batch arrays are rejected; use the
+  MCP `batch` tool for ordered operations. Requests without an `id` are notifications and receive an
+  empty HTTP 202 response. In addition to the MCP methods, the JSON-RPC method `ping` is answered
+  directly without entering the editor's main-thread queue. Tool results are MCP content blocks;
+  ordinary results are serialized JSON in a text block, image operations add image blocks, and tool
+  failures use `isError:true` with a readable message.
+- After the raw-protocol `auth` handshake, each input line produces one JSON response line. A line
+  starting with `{` is parsed as a JSON-RPC request whose `params` are positional; a line starting
+  with `[` is a sequential batch whose items are command strings or `{method, params|args}` objects;
+  any other line is parsed as whitespace-separated text with double-quoted grouping. Text responses
+  use `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
+
+For raw-protocol optional boolean/enum flags, both the historical bare positional spelling (`true`,
+`now`) and the documented `name=value` spelling (`discard=true`, `wear=now`) are accepted. MCP uses
+ordinary named JSON properties instead.
 
 ## Transport security and authentication
 
@@ -31,14 +50,15 @@ loopback service:
   HTTP 401 with a Bearer challenge. Token comparison is constant-time.
 - Raw TCP clients must send `auth <token>` as the first line. Until authentication succeeds, every
   command is rejected.
-- Bind addresses must be loopback (`127.0.0.1`, `localhost`, or `::1`); non-loopback listener
-  configuration is refused at startup and by the settings UI. MCP additionally rejects non-loopback
-  remote endpoints at request time as defence in depth.
+- Bind addresses must be loopback (`127.0.0.1`, `localhost`, or `::1`). A non-loopback listener
+  configuration prevents the affected server from starting and is rejected by the settings UI. Both
+  services additionally reject non-loopback remote endpoints at request/connection time as defence in depth.
 - HTTP `Host` validation is enabled as a DNS-rebinding defence. The request URL host and port must
   match the configured loopback listener.
 - Browser origins are denied by default. There is no wildcard CORS. A request carrying an `Origin`
-  header is rejected unless the exact origin is listed in `allowed_origins`; `Origin: null` is not
-  accepted. Native clients normally do not send `Origin` and are unaffected. CORS preflight is
+  header is rejected unless it case-insensitively matches a complete `allowed_origins` entry;
+  `Origin: null` is not accepted. Native clients normally do not send `Origin` and are unaffected.
+  CORS preflight is
   answered only for an explicitly allowed origin and includes `Authorization` in the allowed headers.
 - Request and connection bounds are enforced: `max_request_body_bytes` (default 1 MiB, HTTP 413),
   `max_tcp_line_chars` (default 64 KiB), `max_http_connections` (default 32, HTTP 429 when exceeded),
@@ -120,15 +140,17 @@ exposed to a LAN or the Internet.
 - **Case-sensitive** (`Ordinal`): section and category must match the labels returned by
   `sections`/`categories` (`face`, `irises` → `unknown section`, `no tab`). The errors are
   actionable: `unknown section` lists the valid labels, `no tab` lists the tabs of the section.
-  Parameter `label`/`key`/`path` matching is case-insensitive.
-- `Accessories` is not exposed yet (no preset selector; not critical).
-- `Look` (light/shadow) is not exposed (subjective, few parameters).
+  Parameter `label`/`key`/`path` matching is case-insensitive. Category labels can vary with editor
+  version and UI language (for example iris editing may appear as `Irises` or `Eyes`); always use the
+  exact labels returned by the running editor instead of hard-coding examples.
+- `Accessories` is not exposed yet; it uses a different UI rather than this preset-selector surface.
+- `Look` (light/shadow) is not exposed; it is outside the current automation surface.
 - `sections` → `[{id, title}]`; available offline.
 
 ## Categories
 
 `categories(section)` → `{section, categories:[…]}`. The call switches the editor to `section` and
-returns it; each entry carries a kind and counters:
+returns it; each entry is `{name, kind, params, colors, presets, has_clear_preset}`:
 
 - `kind` — `parametric` if the category has its own adjustable parameters (numeric/colors), otherwise
   `preset-only`. Rules: Face/Body — by the presence of parameters; Hair — all tabs are `preset-only`
@@ -141,8 +163,9 @@ returns it; each entry carries a kind and counters:
 `has_clear_preset` semantics:
 
 - `true` — the tab has a Clear slot selecting "nothing". While the tab is empty, `enter` returns an
-  empty list and `needs_preset:true`; after any real preset is selected the parameter set is the
-  same. This flag is not equivalent to `needs_preset` (a tab with a Clear slot may already be filled).
+  empty list and `needs_preset:true`. Outside Outfit, once any real preset is selected the parameter
+  schema is the same for every preset in that category; Outfit remains item-specific. This flag is not
+  equivalent to `needs_preset` (a tab with a Clear slot may already be filled).
 - `false` — no Clear slot; a preset is always applied and **replaces** all parameter values.
 
 Kind and counters are read from the eager VM collection and are correct immediately, without warming
@@ -178,10 +201,12 @@ is named `"(clear)"`. The label source and maintenance are internal (see `intern
 
 ## Category and parameters
 
-`enter(section, category)` → `{kind, parameters[], globals?, item?, needs_preset?}`.
+`enter(section, category, view?)` → `{category, kind, has_clear_preset, parameters[], globals?, item?, needs_preset?, view}`.
 
-- `parameters` is a **single list** of the category's own parameters, numeric and color alike. Each
-  entry is `{index, path, kind: "float"|"combined"|"color", label, value, min?, max?, key?, global?}`.
+- `parameters` is a **single list** of the category's own parameters, numeric and color alike. Every
+  entry carries `{index, path, kind: "float"|"combined"|"color", label, value, min, max}`; `min`/`max`
+  are `null` for colors. Color entries additionally carry `{name, group, id}`; `key` is included when
+  non-empty and `global:true` only when the color is a shared/global value.
 - `path` is stable across repeated `enter` calls (`Section/Category/Name`; for global colors
   `Section/Name`); `index` is short-lived and valid only until the next `enter` or model change.
 - `label` and the category/path strings are **language-bound** (they mirror the editor UI, so the
@@ -196,8 +221,8 @@ is named `"(clear)"`. The label source and maintenance are internal (see `intern
   values addressed from several tabs via a section-level path (`Skin/Color`, `Hairstyle/Main`) and
   are therefore not duplicated into `parameters`. Their entries still carry `global:true`.
 
-Setting: `set_param(section, category, <path|label|key|index>, value)`, dispatched by `kind`
-(number or `#RRGGBB` / `r,g,b`). `path` is preferred; `label`/`name`, `key` and `index` are also
+Setting: `set_param(section, category, index, value)`, where the `index` argument may be a path,
+label, key, or numeric index, dispatched by `kind` (number or `#RRGGBB` / `r,g,b`). `path` is preferred; `label`/`name`, `key` and `index` are also
 accepted. `r,g,b` must be in 0..1; `NaN`/`Infinity` are rejected (they send the engine into an
 infinite rebuild). Numeric read-back is rounded to 3 digits as in the UI; writes are clamped to the
 union of `[min,max]` and the current value; the color echo is normalized to `#RRGGBB`.
@@ -225,13 +250,20 @@ model.
 
 ## Actions
 
+The signatures below use positional shorthand. MCP `tools/call` and `batch` still require the exact
+named keys from each tool schema. In particular, `select_preset` names its preset argument `index`
+(the value is the `id`/`index` returned by `presets`), and `set_param` names its addressing argument
+`index` even when that value is a stable path, label, or key rather than a numeric index.
+
 - `presets(section, category, [source])` → `[{id, index, name, kind, selected}]` (`name`: label, else
   resource id; Clear: `"(clear)"`, kind `clear`; custom items kind `custom`). `id == index` is the
   continuous position. `source` (optional, default `all`) is a stateless filter: `all` (custom +
-  stock), `presets` (stock only), `custom` (custom only). `selected` (`true`/`false`, `null` on the
+  stock), `presets` (stock only), `custom` (custom only). Filtering never renumbers entries, so a
+  filtered result can contain gaps but every returned id still addresses the same item in
+  `select_preset` and `preset_preview_*`. `selected` (`true`/`false`, `null` on the
   Clear slot) is the read-only applied-preset marker - the engine's `PresetOptionViewModel.IsSelected`.
   The label machinery is internal.
-- `select_preset(section, category, id, [params])` — by the `id` from `presets` (custom and stock share
+- `select_preset(section, category, index, [params])` — the `index` argument carries the `id`/`index` from `presets` (custom and stock share
   one id space). The Clear preset has kind `clear` (`ClearTransferableGroup()`). Returns the applied
   preset's `name` (label, else resource id) or `"cleared"`; `resourceName` is never exposed. With
   `params=true` it returns an object `{name, category, kind, has_clear_preset, parameters, item?}`
@@ -242,9 +274,9 @@ model.
 - `create_custom_preset(section, category, name)` — create a named custom preset (a Custom sub-tab
   item) in one call; `name` is applied through the dialog-free registry rename, so it gets a
   meaningful identifier immediately. Returns `{section, category, id, name, kind:"custom", renamed}`
-  where `id` is the preset's continuous id in `presets` (custom items come first). A fresh item is an
-  empty template (no strand geometry) until it is sculpted in the design editor. Creating does not
-  apply the preset; use `select_preset` for that. Blocking.
+  where `id` is the preset's continuous id in `presets` (custom items come first). A fresh item starts
+  as the editor-defined empty/custom template for that category; deeper item authoring is not exposed
+  as an automation surface. Creating does not apply the preset; use `select_preset` for that. Blocking.
 - `import_custom_preset(section, category, path, name?, wear?)` — import a reusable custom item
   (`*.vroidcustomitem`) from a host path into the Custom tab of the matching Hairstyle or Outfit
   category. The target category comes from the file, so a file imported from another tab in the same
@@ -268,25 +300,34 @@ model.
   pause (save-as: the file appears; in-place: the dirty flag `IsUnSaved` clears); otherwise
   `{ok:false,error}`. After save-as the path is registered on the engine/plugin session, so a later
   `save` without a path writes to the new file.
+- `open(path)` — open an existing `.vroid` host path. Blocking: on return the model is built and
+  `state.ready=true`. Valid only from the model select; with a model open it returns the same explicit
+  save/discard guidance as `create`. Directories, missing paths, and non-regular files are rejected.
+  Returns the resolved host path.
 - `create <female|male>` — a new character from a built-in template (the same choice as the stock
   "Create New Model" dialog). Blocking, like `open`: on return the model is built and
   `state.ready=true`. Valid only from the start screen; with a model open it returns
   "first save/main_menu", forcing the caller to resolve pending changes explicitly (`save` →
   `main_menu`, or `main_menu` with `discard=true`). Returns `{gender, variant}`.
-- `preset_preview_list(section, category, ids)` and
+- `preset_preview_list(section, category, indexes)` and
   `preset_preview_range(section, category, start, count)` — visual selection of presets by the same
   continuous `id` (custom items included). The list variant takes 1..12 explicit ids; the range
   variant walks consecutive ids (`count` 1..12; out-of-range is an error, not trimmed). Each result
-  element carries `{id, index, name, kind}` (the same as in `presets`), so no manual join is needed.
-  In MCP the images arrive as inline image blocks; `mode` controls writing `preset_<i>.png`. `b64`
-  (range only) returns base64 PNG inline for the VLM harness. Caveats: some Face overlays
+  element carries `{id, index, name, kind}` (the same as in `presets`), plus `ok` and either
+  `{file, bytes}` on success or `error` when that one preview is unavailable/clear. `b64` also adds
+  `data`; the other modes return image data through MCP content blocks rather than JSON. In MCP the
+  images arrive as inline image blocks; `mode` controls writing `preset_<i>.png`. `b64`
+  (range only) is the raw-protocol/VLM-harness spelling and returns base64 PNG in the JSON result; it
+  is not part of the MCP tool schema. Caveats: some Face overlays
   (lips/lashes/cheeks) render on a generic head rather than the current model;
   clothing/hairstyle/eyes reflect the real preset. All previews carry the editor's fixed
   light/self-shadowing (e.g. a pink shadow on the neck), which is not a parameter and cannot be
   removed (the Look section is outside the API).
-- `screenshot(mode)` — preview-only PNG. `inline` (MCP default) returns a base64 image without writing
-  to disk; `file` writes `screenshot.png` (raw-protocol default); `both` does both. Requires an open
-  model; `ui_screenshot` is the exception and works without one.
+- `screenshot(mode)` — preview-only PNG. On MCP, `inline` (default) returns an image content block
+  without writing to disk and `both` also writes `screenshot.png`; `file` writes only that file. The
+  raw protocol defaults to `file` and reports the file/status rather than embedding image bytes.
+  Requires an open model. The MCP `ui_screenshot` tool is the exception and works without one, but it
+  is a developer tool hidden and rejected unless `dev_tools=true` in `servers.json`.
 - `main_menu(discard?)` — return to the model select. A clean model returns without extra arguments.
   With unsaved changes the call fails unless `discard=true` is passed explicitly; otherwise save first.
   Unsaved edits are never discarded implicitly.
@@ -308,6 +349,9 @@ model.
   queued, batch?}`: the current command (if running > 3 s), the queue length, and the batch position
   `{index,total,method}`. Useful to recognize that a timed-out batch is still applying and avoid
   repeating it. No model required.
+- **`help(topic?)`** (MCP) — detailed client guidance for `outfit`, `presets`, `hair`, `colors`,
+  `values`, `tabs`, `camera`, `sessions`, or `paths`. With no topic it returns the topic list;
+  an unknown topic also returns that list rather than an error. Read-only and model-independent.
 
 ## Camera
 
@@ -362,16 +406,17 @@ The agent must not be left with the "unsaved changes" dialog.
 
 The raw line protocol additionally exposes commands not published over MCP. They are intended for
 reverse-engineering and tooling (label overlays, i18n dumps, render-quality probes, the settings
-dialog, full-window screenshots) and are documented in [`internal-api.md`](internal-api.md). Preset
-icons are exported by the `icons` command and keyed by `resourceName`; raw `resourceName`/`itemId`
-stay on the developer surface (identifier parsing — `internal-api.md` §5).
+dialog, memory probes, and raw full-window screenshots) and are documented in
+[`internal-api.md`](internal-api.md). `ui_screenshot` is the one MCP developer surface and is gated by
+`dev_tools=true`; the `icons` test exports preset previews keyed by `resourceName` for label tooling.
+Raw `resourceName`/`itemId` stay on the developer surface (identifier parsing — `internal-api.md` §5).
 
 ## Implementation notes
 
 - **Network:** both services bind only configured loopback endpoints (default
   `127.0.0.1:17891` and `127.0.0.1:17890`); non-loopback listener configuration is refused. The MCP
-  handler additionally rejects non-loopback remote endpoints (`RemoteEndPoint` → `403`) as defence
-  in depth. Host-header validation, exact-origin CORS, bearer authentication, and size/connection
+  handler additionally rejects non-loopback remote endpoints (`RemoteEndPoint` → `403`), and the raw TCP
+  server applies the same loopback remote-endpoint check, as defence in depth. Host-header validation, exact-origin CORS, bearer authentication, and size/connection
   limits are applied before dispatch. Remote clients are not supported.
 - **HTTP framing:** every MCP response is sent with an explicit `Content-Length` and
   `Connection: close` (`KeepAlive=false`). Otherwise the runtime uses `Transfer-Encoding: chunked`,

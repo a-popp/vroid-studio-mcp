@@ -50,6 +50,8 @@ public static class ArgParse
         if (!string.IsNullOrEmpty(text))
         {
             var t = text.Trim();
+            var prefix = name + "=";
+            if (t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) t = t.Substring(prefix.Length);
             foreach (var (word, v) in map)
                 if (string.Equals(t, word, StringComparison.OrdinalIgnoreCase))
                 {
@@ -70,6 +72,8 @@ public static class ArgParse
         if (!string.IsNullOrEmpty(text))
         {
             var t = text.Trim();
+            var prefix = name + "=";
+            if (t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) t = t.Substring(prefix.Length);
             for (int i = 0; i < choices.Length; i++)
                 if (string.Equals(t, choices[i], StringComparison.OrdinalIgnoreCase))
                 {

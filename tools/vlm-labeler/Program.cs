@@ -27,6 +27,7 @@ public static class Program
         public int TimeoutSeconds = 600;
         public string Host = "127.0.0.1";
         public int Port = 17890;
+        public string Credential = Environment.GetEnvironmentVariable("VROID_MCP_TOKEN") ?? "";
     }
 
     public static int Main(string[] argv)
@@ -37,6 +38,7 @@ public static class Program
         if (opt == null) { PrintHelp(); return 0; }
 
         using var rpc = new RpcClient(opt.Host, opt.Port, opt.TimeoutSeconds * 1000);
+        rpc.Authenticate(opt.Credential);
         using var vlm = new VlmClient(opt.Api, opt.Model, opt.TimeoutSeconds);
         var prompts = new PromptBook(opt.Prompts);
 
@@ -232,6 +234,7 @@ public static class Program
                 case "--timeout": o.TimeoutSeconds = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "--host": o.Host = Next(); break;
                 case "--port": o.Port = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--token": o.Credential = Next(); break;
                 default: throw new Exception($"unknown argument: {a} (try --help)");
             }
         }
@@ -262,6 +265,7 @@ Usage: dotnet run --project tools/vlm-labeler -- [options]
   --prompts <file>    JSON prompt overrides: {system, sections, categories}
   --timeout <sec>     Per-call timeout (default 600)
   --host/--port       Command server (default 127.0.0.1:17890)
+  --token <secret>    TCP auth credential (or VROID_MCP_TOKEN; never printed)
   -h, --help          Show this help");
     }
 }

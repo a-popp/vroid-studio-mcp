@@ -95,43 +95,37 @@ public static class Presets
         var presetNode = Get(category, "PresetCategoryViewModel") ?? category;
 
         source = string.IsNullOrEmpty(source) ? "all" : source.ToLowerInvariant();
-        bool wantCustom = source == "all" || source == "custom";
-        bool wantPreset = source == "all" || source == "presets";
 
-        if (wantCustom)
+        foreach (var o in Enumerate(Get(presetNode, "_customItems") ?? Get(presetNode, "CustomItemOptions")))
         {
-            foreach (var o in Enumerate(Get(presetNode, "_customItems") ?? Get(presetNode, "CustomItemOptions")))
+            var t = TypeName(o) ?? "";
+            if (t.EndsWith("AddCustomItemOptionViewModel") || t.EndsWith("ImportCustomItemOptionViewModel")) continue;
+            var model = Get(o, "_model");
+            list.Add(new Entry
             {
-                var t = TypeName(o) ?? "";
-                if (t.EndsWith("AddCustomItemOptionViewModel") || t.EndsWith("ImportCustomItemOptionViewModel")) continue;
-                var model = Get(o, "_model");
-                list.Add(new Entry
-                {
-                    Kind = "custom",
-                    Name = Get(o, "DisplayName") as string ?? TryGetLabel(o) ?? "(custom)",
-                    Option = o,
-                    File = Get(model, "FilePath") as string,
-                    CustomId = SafeStr(Get(model, "CustomItemId")),
-                });
-            }
+                Kind = "custom",
+                Name = Get(o, "DisplayName") as string ?? TryGetLabel(o) ?? "(custom)",
+                Option = o,
+                File = Get(model, "FilePath") as string,
+                CustomId = SafeStr(Get(model, "CustomItemId")),
+            });
         }
-        if (wantPreset)
+        foreach (var o in Enumerate(Get(presetNode, "PresetOptions")))
         {
-            foreach (var o in Enumerate(Get(presetNode, "PresetOptions")))
+            var model = Get(o, "Model");
+            bool clear = (TypeName(o) ?? "").Contains("ClearOption");
+            list.Add(new Entry
             {
-                var model = Get(o, "Model");
-                bool clear = (TypeName(o) ?? "").Contains("ClearOption");
-                list.Add(new Entry
-                {
-                    Kind = clear ? "clear" : "preset",
-                    Name = DisplayName(o),
-                    Option = o,
-                    ResourceName = Get(model, "resourceName") as string,
-                    ItemId = Get(model, "itemId") as string,
-                });
-            }
+                Kind = clear ? "clear" : "preset",
+                Name = DisplayName(o),
+                Option = o,
+                ResourceName = Get(model, "resourceName") as string,
+                ItemId = Get(model, "itemId") as string,
+            });
         }
         for (int i = 0; i < list.Count; i++) list[i].Id = i;
+        if (source == "custom") return list.Where(e => e.Kind == "custom").ToList();
+        if (source == "presets") return list.Where(e => e.Kind != "custom").ToList();
         return list;
     }
 

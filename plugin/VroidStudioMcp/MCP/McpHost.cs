@@ -56,7 +56,7 @@ public static class McpHost
         "returned separately under 'globals'. Prefer the path; " +
         "set_param also accepts the short name or the index. By default enter also frames the camera on the category's " +
         "subject (view='keep' to leave it; the applied view is reported as 'view').\n" +
-        "Numeric/combined values are floats passed as strings (clamped to the parameter's [min,max]; the result carries " +
+        "Numeric/combined values are floats (JSON numbers or numeric strings; clamped to the union of the parameter's [min,max] and its current value; the result carries " +
         "clamped:true when adjusted); colors take '#RRGGBB' or 'r,g,b' (0..1). Presets are addressed by index from presets(); " +
         "the clear entry is named '(clear)'.\n\n" +
         "SEMANTICS: every mutating call is BLOCKING for the client and runs on the editor's main thread; it resolves by waiting " +
@@ -100,24 +100,25 @@ public static class McpHost
                 "describes the top.",
             ["presets"] =
                 "PRESETS\n" +
-                "- presets(section, category, [source]) -> [{id,index,name,kind}] in display order, one continuous list. " +
+                "- presets(section, category, [source]) -> [{id,index,name,kind,selected}] in display order, one continuous list. " +
                 "id == index is the value for select_preset/preset_preview_*; kind is 'custom' | 'preset' | 'clear'. Custom " +
                 "presets (the user's saved items) come first, then the stock presets; a category may have neither. source " +
-                "(default 'all', stateless) filters: 'presets' (stock only) or 'custom' (custom only). name is a human label " +
+                "(default 'all', stateless) filters: 'presets' (stock only) or 'custom' (custom only). Filtering never renumbers " +
+                "entries, so a filtered result can contain gaps but every returned id still addresses the same item. name is a human label " +
                 "when known, otherwise the internal id. The clear entry has kind 'clear'/name '(clear)'; its id is NOT fixed.\n" +
-                "- select_preset(section, category, id) blocks until applied and returns the applied preset's name or 'cleared'. Use the " +
+                "- select_preset(section, category, index) blocks until applied and returns the applied preset's name or 'cleared'. Use the " +
                 "kind 'clear' entry to clear; id 0 may be a real preset or a custom item. With params=true it instead returns an object " +
                 "{name, category, kind, has_clear_preset, parameters, globals?, item?} - the same payload as enter - so Outfit can " +
                 "fetch the new item's sliders without a second call.\n" +
                 "- Custom presets are the user's own saved items (Custom sub-tab), applied exactly like a stock preset. They are " +
                 "global (saved on disk) and show up in every model. Create one, named, with " +
-                "create_custom_preset(section, category, name) -> {id,name}; it is an empty template until it is\n" +
-                "designed in the hair design editor.\n" +
+                "create_custom_preset(section, category, name) -> {id,name}; it starts as the editor-defined empty/custom " +
+                "template for its category. Deeper item authoring is not exposed as an automation surface.\n" +
                 "- Custom-item files (*.vroidcustomitem; Hairstyle and Outfit only): " +
                 "import_custom_preset(section, category, path, name?, wear?) imports a file into the Custom tab " +
                 "(the category comes from the file; wear='now' applies it, 'later' (default) only adds it) and " +
-                "returns the new item; export_custom_preset(section, category, id, path, save?, overwrite?) " +
-                "exports the Custom-tab item at id. save=true (default) includes the worn item's current " +
+                "returns the new item; export_custom_preset(section, category, index, path, save?, overwrite?) " +
+                "exports the Custom-tab item at that preset index. save=true (default) includes the worn item's current " +
                 "design; an unworn item is exported as stored.\n" +
                 "- has_clear_preset (in categories/enter): true means the tab has a Clear slot - selecting it " +
                 "removes the element entirely. When such a tab is currently empty, enter returns no parameters and " +
@@ -154,11 +155,11 @@ public static class McpHost
                 "shared across those tabs, not across every section.",
             ["values"] =
                 "VALUES\n" +
-                "- Parameter 'kind' is 'float' | 'combined' | 'color'. Numeric values are floats passed as strings; both kinds " +
+                "- Parameter 'kind' is 'float' | 'combined' | 'color'. Numeric values are floats (JSON numbers or numeric strings); both kinds " +
                 "read back rounded to 3 decimals (matching the UI).\n" +
                 "- min/max are the UI slider range, not the model's valid domain (preset defaults can sit outside it). set_param " +
-                "clamps to the union of [min,max] and the current value - so it never moves an existing out-of-range default, " +
-                "while still rejecting clearly bogus input - and adds clamped:true when it adjusted the value.",
+                "clamps finite input to the union of [min,max] and the current value - so it never moves an existing out-of-range default - " +
+                "and adds clamped:true when it adjusted the value. Non-numeric, NaN and infinite input is rejected.",
             ["tabs"] =
                 "TABS\n" +
                 "- 'Face Sets' is an aggregate tab: it exposes the same underlying parameters as the individual Face tabs. " +
@@ -198,7 +199,7 @@ public static class McpHost
                 "- open(path) and create(gender) are only valid from the model select and BLOCK until the model is ready. If a model is " +
                 "open, first save then main_menu (keep), or main_menu with discard=true. Unsaved edits are never discarded implicitly.\n" +
                 "- Model-dependent tools (categories, enter, presets, select_preset, set_param, save, camera, screenshot, " +
-                "label_set, preset_preview_*) require an open model; at the model select they return an error ('no model open') " +
+                "preset_preview_*) require an open model; at the model select they return an error ('no model open') " +
                 "instead of touching stale session state. ui_screenshot is the exception: it works without a model.\n" +
                 "- Section and category names are CASE-SENSITIVE: pass them exactly as listed by sections()/categories().\n" +
                 "- save: with a path it is save-as; without a path it saves in place only if the model already has a file (a freshly " +
@@ -561,9 +562,22 @@ public static class McpHost
     private static string Val(JsonElement args, string key) =>
         args.ValueKind == JsonValueKind.Object && args.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null ? Scalar(v) : null;
 
+    private static bool KeysAllowed(JsonElement args, string tool, out string error, params string[] allowed)
+    {
+        error = null;
+        if (args.ValueKind == JsonValueKind.Undefined) return true;
+        if (args.ValueKind != JsonValueKind.Object)
+        { error = $"{tool}: arguments must be an object of named arguments"; return false; }
+        foreach (var prop in args.EnumerateObject())
+            if (!allowed.Contains(prop.Name))
+            { error = $"{tool}: unknown argument '{prop.Name}' (expected: {string.Join(", ", allowed)})"; return false; }
+        return true;
+    }
+
     private static bool BuildCamera(JsonElement args, out string method, out List<string> list, out string error)
     {
         method = "camera"; list = null; error = null;
+        if (!KeysAllowed(args, "camera", out error, "action", "region", "angle", "x", "y", "value", "preset")) return false;
         var action = Val(args, "action");
         if (string.IsNullOrEmpty(action))
         { error = "camera: 'action' is required (reset|frame|angles|zoom|pan|rotate|projection|view|probe)"; return false; }
@@ -589,13 +603,15 @@ public static class McpHost
     private static bool BuildScreenshot(JsonElement args, out string method, out List<string> list, out string error)
     {
         method = "screenshot"; error = null;
-        list = new List<string> { Val(args, "mode") ?? "inline", Val(args, "view") };
+        if (!KeysAllowed(args, "screenshot", out error, "mode")) { list = null; return false; }
+        list = new List<string> { Val(args, "mode") ?? "inline" };
         return true;
     }
 
     private static bool BuildUiScreenshot(JsonElement args, out string method, out List<string> list, out string error)
     {
         method = "uiscreenshot"; error = null;
+        if (!KeysAllowed(args, "ui_screenshot", out error, "mode")) { list = null; return false; }
         list = new List<string> { Val(args, "mode") ?? "inline" };
         return true;
     }
@@ -605,6 +621,7 @@ public static class McpHost
     private static bool BuildPreviewList(JsonElement args, out string method, out List<string> list, out string error)
     {
         method = "preset_preview_list"; list = null; error = null;
+        if (!KeysAllowed(args, "preset_preview_list", out error, "section", "category", "indexes", "mode")) return false;
         var section = Val(args, "section");
         var category = Val(args, "category");
         if (string.IsNullOrEmpty(section) || string.IsNullOrEmpty(category))
@@ -628,6 +645,7 @@ public static class McpHost
     private static bool BuildPreviewRange(JsonElement args, out string method, out List<string> list, out string error)
     {
         method = "preset_preview_range"; list = null; error = null;
+        if (!KeysAllowed(args, "preset_preview_range", out error, "section", "category", "start", "count", "mode")) return false;
         var section = Val(args, "section");
         var category = Val(args, "category");
         if (string.IsNullOrEmpty(section) || string.IsNullOrEmpty(category))
@@ -967,15 +985,15 @@ public static class McpHost
               new() { ["section"] = EnumSchema("Section label.", sections) }),
 
             T("enter",
-              "Open a category and return its parameters. Returns {category, kind, parameters:[{index,path,label,kind,value,min,max}], " +
-              "globals?}. " +
-              "parameter kind is 'float' | 'combined' | 'color'. Colors additionally expose {name,group}; a symmetric " +
+              "Open a category and return its parameters. Returns {category, kind, has_clear_preset, parameters:[{index,path,label,kind,value,min,max}], " +
+              "globals?, item?, needs_preset?, view}. " +
+              "parameter kind is 'float' | 'combined' | 'color'. Colors additionally expose {name,group,id}; a symmetric " +
               "color whose two sides differ (e.g. Iris 'Both Eyes') reports value=null (it can still be set). " +
               "'globals' lists the section's shared colours (hair Main/Emission, the shared skin base) separately from the " +
-              "category's own parameters; they are addressed by their portable Section-level path with set_param from any tab. " +
+              "category's own parameters; they are addressed by their portable Section-level path with set_param from any relevant tab. " +
               "If the category is currently empty (has_clear_preset slot active) and no real preset is chosen yet, " +
-              "parameters is empty and needs_preset=true is returned - select a preset first; the parameter set is then " +
-              "identical for every preset. " +
+              "parameters is empty and needs_preset=true is returned - select a preset first. Outside Outfit, the parameter schema " +
+              "is then identical for every preset in that category; Outfit schemas remain item-specific. " +
               "Use the stable global 'path' (Section/Category/Name; global hair colours use Section/Name) with set_param; " +
               "it survives re-entry, while the " +
               "short 'index' is only valid until you re-enter the category or the model changes. Names/labels are also accepted. " +
@@ -998,12 +1016,13 @@ public static class McpHost
               }),
 
             T("presets",
-              "List the presets of a category as one continuous list. Returns [{id,index,name,kind}] " +
+              "List the presets of a category as one continuous list. Returns [{id,index,name,kind,selected}] " +
               "in display order, where id == index is the value to pass to select_preset / " +
               "preset_preview_*; kind is 'custom' | 'preset' | 'clear'. Custom presets (the user's saved " +
               "items) come first, followed by the stock presets; a category may have neither. source " +
               "(optional, default 'all') filters the result without changing any state: 'all' (custom + " +
-              "stock), 'presets' (stock only), 'custom' (custom only). 'name' is a human-readable label " +
+              "stock), 'presets' (stock only), 'custom' (custom only). Filtering never renumbers entries, so filtered results can contain gaps " +
+              "but every returned id still addresses the same item. 'name' is a human-readable label " +
               "when known, otherwise the internal id; the empty/Clear slot is named '(clear)'. Read-only.",
               new[] { "section", "category", "source" }, new[] { "section", "category" },
               new()
@@ -1018,7 +1037,8 @@ public static class McpHost
               "(it gives each entry an index and a human label when known), pick the most promising ones, then pass " +
               "their indexes here. 'indexes' is required: an array of preset indexes from presets() (numbers only, " +
               "max 12 per call, duplicates are collapsed; an out-of-range index fails the whole call). " +
-              "Each returned item carries {index,name} (the same name as in presets), so no separate join is needed. " +
+              "Each returned item carries {id,index,name,kind,ok} plus file/bytes/data or error depending on the outcome and mode " +
+              "(the same name/id/kind as in presets), so no separate join is needed. " +
               "mode='inline' (default) returns image blocks with no files; 'file' writes preset_<i>.png; 'both' does both. " +
               "Blocking: each preview is generated, so responses take a few seconds per preset. " +
               "Fidelity varies: outfit/hair/eye previews reflect the actual preset, but some Face overlays " +
@@ -1047,7 +1067,8 @@ public static class McpHost
               "Return preview thumbnails of a consecutive run of a category's presets as inline images. " +
               "start = preset index from presets(); count = how many consecutive presets to return " +
               "(1..12, default 1; any index past the category's presets, or count > 12, is an error - nothing is trimmed). " +
-              "Each returned item carries {index,name} (the same name as in presets), so no separate join is needed. " +
+              "Each returned item carries {id,index,name,kind,ok} plus file/bytes/data or error depending on the outcome and mode " +
+              "(the same name/id/kind as in presets), so no separate join is needed. " +
               "mode='inline' (default) returns image blocks with no files; 'file' writes preset_<i>.png; 'both' does both. " +
               "Prefer preset_preview_list when you already know which presets you want. Blocking. " +
               "Fidelity varies: outfit/hair/eye previews reflect the actual preset, but some Face overlays " +
@@ -1088,8 +1109,8 @@ public static class McpHost
             T("create_custom_preset",
               "Create a new custom preset (a Custom sub-tab item, the user's own reusable preset) with the given " +
               "name, in one call. Custom presets are global (saved on disk) and appear in every model; they list, " +
-              "preview and apply exactly like a stock preset (see presets/select_preset). A freshly created item is " +
-              "an empty template (it has no strand geometry yet) until it is sculpted. Returns " +
+              "preview and apply exactly like a stock preset (see presets/select_preset). A freshly created item starts as " +
+              "the editor-defined empty/custom template for its category; deeper item authoring is not exposed as an automation surface. Returns " +
               "{section,category,id,name,kind:'custom',renamed}: id is the preset's id in presets() (custom first). " +
               "Creating does not apply the preset to the model; select it with select_preset when you want to use it. Blocking.",
               new[] { "section", "category", "name" }, new[] { "section", "category", "name" },
@@ -1120,7 +1141,7 @@ public static class McpHost
 
             T("export_custom_preset",
               "Export a custom preset (a Custom-tab item, *.vroidcustomitem) from a Hairstyle or Outfit category " +
-              "to a host path. `id` is the preset id from presets(); the item may be worn or not. save=true " +
+              "to a host path. `index` is the preset id/index from presets(); the item may be worn or not. save=true " +
               "(default) first saves the worn item's current design into its reusable file, so unsaved edits are " +
               "included; for an unworn item that step is skipped (saved=false) and the stored file is exported " +
               "as-is. save=false exports the stored file without touching the model. overwrite=false refuses to " +
@@ -1181,6 +1202,7 @@ public static class McpHost
                   ["action"] = EnumSchema("Camera action.", camActions),
                   ["region"] = EnumSchema("Region for action=frame (the orbit center and framing).", camRegions),
                   ["angle"] = EnumSchema("Optional angle for action=frame (default front).", camAngles),
+                  ["preset"] = P("string", "Legacy alias for region; prefer region."),
                   ["x"] = P("number", "First value: yaw for angles (180=front), X for pan/view."),
                   ["y"] = P("number", "Second value: pitch for angles (0=level), Y for pan/view."),
                   ["value"] = P("number", "Value for zoom/rotate."),
