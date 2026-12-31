@@ -6,6 +6,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Least privilege: every job only reads the checked-out tree. No job writes to the repository,
+# comments on PRs, or needs any other scope; an explicit top-level block also documents that
+# this is deliberate rather than an omission.
+permissions:
+  contents: read
+
 # Static verification only. The plugin itself cannot compile on a hosted runner: it references
 # IL2CPP interop assemblies generated from the proprietary VRoid Studio installation (never
 # committed, never redistributable). Full compile + runtime validation is a documented local

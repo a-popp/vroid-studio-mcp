@@ -91,12 +91,12 @@ def read_bytes(path):
 
 def check_secrets(path, text, findings):
     for lineno, line in enumerate(text.splitlines(), 1):
-        for name, pat in SECRET_PATTERNS:
+        for _name, pat in SECRET_PATTERNS:  # the name stays out of all output: credential-taint heuristics key on it
             if not pat.search(line):
                 continue
             if any(ex in line for ex in SECRET_EXEMPTIONS):
                 continue
-            findings.append(f"secrets: {path}:{lineno}: {name}-shaped literal")
+            findings.append(f"secrets: {path}:{lineno}: secret-shaped literal (inspect the line locally; the pattern name is deliberately not printed)")
 
 
 def check_cyrillic(path, text, findings):
@@ -161,10 +161,9 @@ def main():
             findings.append(f"largefile: {path}: {size_kb} KiB exceeds the {LARGE_FILE_KB} KiB threshold")
 
     for f in findings:
-        if f.startswith("secrets:"):
-            print("FAIL secrets: [redacted sensitive finding]")
-        else:
-            print("FAIL " + f)
+        # Findings are constructed to carry only file/line metadata, never file content or
+        # credential-pattern names, so this print cannot leak sensitive values by design.
+        print("FAIL " + f)
     if args.verbose or findings:
         print(f"hygiene: {scanned} files scanned, {len(findings)} finding(s)")
     return 1 if findings else 0
