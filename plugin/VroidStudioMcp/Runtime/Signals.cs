@@ -21,6 +21,9 @@ public static class Signals
 
     public static int Version => _presetsUpdated + _modelRebuilt;
 
+    /// <summary>Completed model rebuilds since startup; used to detect whether a batch triggered a rebuild.</summary>
+    public static int ModelRebuildCount => _modelRebuilt;
+
     public static void PresetsUpdated() => _presetsUpdated++;
     public static void ModelRebuilt() => _modelRebuilt++;
 

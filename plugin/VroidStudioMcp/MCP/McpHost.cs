@@ -1180,6 +1180,28 @@ public static class McpHost
                   },
               }),
 
+            T("set_params",
+              "Set several parameters of ONE category in a single validated batch. changes is a JSON array of " +
+              "{selector,value} entries (at most 64), where selector uses the same addressing as set_param (global path, " +
+              "short name/label, or numeric index) and value is a float or a '#RRGGBB' color. Every selector and value is " +
+              "validated before the first setter runs, so a malformed or duplicate entry rejects the whole batch with no " +
+              "parameter touched. While the setters run, the native model updater is held so the engine coalesces the batch " +
+              "into one rebuild instead of one per change; the result reports native_rebuilds_suppressed honestly " +
+              "(false when no updater could be held) plus model_rebuild_observed. Blocking. " +
+              "Example: set_params Face Eyes '[{\"selector\":\"Iris Size (X)\",\"value\":0.6},{\"selector\":\"L Eye\",\"value\":\"#3366FF\"}]'",
+              new[] { "section", "category", "changes" }, new[] { "section", "category", "changes" },
+              new()
+              {
+                  ["section"] = EnumSchema("Section label.", sections),
+                  ["category"] = P("string", "Category/tab name from categories()."),
+                  ["changes"] = P("string", "JSON array of {\"selector\":..., \"value\":...} entries (at most 64)."),
+              }),
+
+            T("body_height",
+              "Read the model's height from the editor's own body-height view model. Returns {value (meters), label " +
+              "(formatted as the UI shows it), unit_label, property_label}. Blocking; requires the model to be open and idle.",
+              Array.Empty<string>(), Array.Empty<string>(), new()),
+
             T("camera",
               "Control the editor camera. action is required:\n" +
               "  reset | frame | angles | zoom | pan | rotate | projection | view | probe\n" +
