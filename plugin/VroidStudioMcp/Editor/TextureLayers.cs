@@ -140,13 +140,18 @@ internal static class TextureLayers
 
     // ---------- begin edit ----------
 
-    /// <summary>Convert a preset clothing group to texture-editable layers (the editor's Edit flow).
+    /// <summary>Convert a group to texture-editable layers (the editor's Edit flow). Clothing uses
+    /// the clothing conversion; face/body skin is asset-backed and uses the skin prepare flow.
     /// Undoable. Repeating adds history entries without further effect.</summary>
     internal static object BeginEdit(string groupId)
     {
-        if (!NativeCommands.TryContext(out var context, out _, out var error)) throw new InvalidOperationException(error);
+        if (!NativeCommands.TryContext(out var context, out var model, out var error)) throw new InvalidOperationException(error);
         var transferables = TransferablesOf(context, groupId);
         if (transferables.Count == 0) throw new ArgumentException($"no active item in group '{groupId}'; check texture_groups for active ids");
+        object info = null;
+        try { info = NativeCommands.Call(context, "GetActiveTransferableGroupInfo", groupId); } catch { }
+        var skinTarget = SkinTextures.SkinTargetOfType(Get(info, "Type") as string);
+        if (skinTarget != null) return SkinTextures.Prepare(context, model, skinTarget);
         var ids = NativeCommands.NativeStringList(transferables.Select(t => t.id));
         NativeCommands.Execute(context, "AdvancedEdit.BeginClothingAdvancedEditCommand", ids, groupId, "Layer");
         return new Dictionary<string, object> { ["ok"] = true, ["group"] = groupId, ["transferables"] = transferables.Count };
