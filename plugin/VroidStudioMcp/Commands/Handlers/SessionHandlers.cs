@@ -16,6 +16,12 @@ public static class SessionHandlers
         // _inEdit is hook-driven (edit root activate/open vs BackToModelSelect); IsEditModelActive
         // stays true after returning to the model select, so it cannot be used directly here.
         bool inEdit = _inEdit;
+        object canUndo = null, canRedo = null;
+        if (inEdit && NativeCommands.TryContext(out var historyContext, out _, out _))
+        {
+            canUndo = Get(historyContext, "CanUndo") is true;
+            canRedo = Get(historyContext, "CanRedo") is true;
+        }
         ctx.Result = new Dictionary<string, object>
         {
             ["ready"] = _modelReady && inEdit,
@@ -23,6 +29,8 @@ public static class SessionHandlers
             ["selectors"] = inEdit ? Selectors.Count : 0,
             ["in_edit"] = inEdit,
             ["section"] = inEdit && _editRootVm != null ? Sections.SectionLabel(Get(_editRootVm, "EditMode")?.ToString()) : null,
+            ["can_undo"] = canUndo,
+            ["can_redo"] = canRedo,
         };
         yield break;
     }

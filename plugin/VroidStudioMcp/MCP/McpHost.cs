@@ -1283,6 +1283,101 @@ public static class McpHost
               new[] { "mode" }, Array.Empty<string>(),
               new() { ["mode"] = EnumSchema("Whether to save before quitting; required when unsaved changes exist.", "save", "discard") }),
 
+            T("texture_groups",
+              "List the model's active texture-bearing transferable groups (Tops, Bottoms, FaceSkin, BodySkin, Iris, ...) " +
+              "as {id, type, resource}. Ids are session-local: they change when a preset is reimported, so relist instead " +
+              "of caching them across sessions or preset changes. Read-only. Requires an open model.",
+              Array.Empty<string>(), Array.Empty<string>(), new()),
+
+            T("texture_layers",
+              "Inventory one group's editable texture images and raster layers: per transferable, its images with " +
+              "editable flag and layers {node, name, opacity, visible, blend_mode}. An empty images list on clothing " +
+              "means the preset has not been converted yet — call texture_begin_edit first. Hidden layers (visible=false) " +
+              "have no visual effect. Ids are session-local. Read-only. Requires an open model.",
+              new[] { "group" }, new[] { "group" },
+              new() { ["group"] = P("string", "Group id from texture_groups().") }),
+
+            T("texture_begin_edit",
+              "Convert a preset clothing group to texture-editable layers, the same conversion the editor's Edit button " +
+              "performs. Undoable. After it completes, texture_layers returns the editable images. Repeating it is " +
+              "harmless but adds history entries. Requires an open model.",
+              new[] { "group" }, new[] { "group" },
+              new() { ["group"] = P("string", "Group id from texture_groups().") }),
+
+            T("texture_export",
+              "Export one raster layer to a PNG file (RGBA, native resolution) for editing in any external tool. " +
+              "The destination must end in .png and must not exist unless overwrite=true. With meta=true a JSON sidecar " +
+              "<path>.json records the transferable/image/node ids and dimensions for pipeline roundtrips. " +
+              "Read-only for the model. Requires an open model.",
+              new[] { "transferable", "image", "node", "path", "overwrite", "meta" }, new[] { "transferable", "image", "node", "path" },
+              new()
+              {
+                  ["transferable"] = P("string", "Transferable id from texture_layers()."),
+                  ["image"] = P("string", "Image id from texture_layers()."),
+                  ["node"] = P("string", "Layer node id from texture_layers()."),
+                  ["path"] = P("string", "Destination PNG path on the machine running the editor."),
+                  ["overwrite"] = P("boolean", "Replace an existing destination file (default false)."),
+                  ["meta"] = P("boolean", "Write a <path>.json metadata sidecar (default false)."),
+              }),
+
+            T("texture_import",
+              "Import a PNG into a texture layer, undoably. Replace mode (node given) requires the PNG to have exactly " +
+              "the layer's dimensions — export first and keep the size. New-layer mode (as_new_layer=true) stacks the PNG " +
+              "above the existing content in normal blend mode; the original layer stays intact. PNG input is validated " +
+              "(1..4096 px per side, at most 16 megapixels, 64 MiB). The rebuild settles before returning; screenshot " +
+              "only after that. Requires an open model.",
+              new[] { "transferable", "image", "path", "node", "as_new_layer" }, new[] { "transferable", "image", "path" },
+              new()
+              {
+                  ["transferable"] = P("string", "Transferable id from texture_layers()."),
+                  ["image"] = P("string", "Image id from texture_layers()."),
+                  ["path"] = P("string", "Source PNG path on the machine running the editor."),
+                  ["node"] = P("string", "Layer node id to replace; omit when as_new_layer is true."),
+                  ["as_new_layer"] = P("boolean", "Stack as a new layer instead of replacing (default false)."),
+              }),
+
+            T("texture_recolor",
+              "Recolor one raster layer in place, transparency preserved, undoable. mode=multiply tints light cloth " +
+              "toward the target while keeping shadows and folds; mode=colorize keeps each pixel's luminance but imposes " +
+              "the target hue/saturation (for already-colored cloth). strength lerps between the original and the full " +
+              "effect (default 1). Color components are 0..1. Requires an open model.",
+              new[] { "transferable", "image", "node", "r", "g", "b", "mode", "strength" }, new[] { "transferable", "image", "node", "r", "g", "b" },
+              new()
+              {
+                  ["transferable"] = P("string", "Transferable id from texture_layers()."),
+                  ["image"] = P("string", "Image id from texture_layers()."),
+                  ["node"] = P("string", "Layer node id from texture_layers()."),
+                  ["r"] = P("number", "Red 0..1."), ["g"] = P("number", "Green 0..1."), ["b"] = P("number", "Blue 0..1."),
+                  ["mode"] = EnumSchema("Recolor mode (default multiply).", "multiply", "colorize"),
+                  ["strength"] = P("number", "Effect strength 0..1 (default 1)."),
+              }),
+
+            T("texture_set_layer",
+              "Change one raster-layer property (name, visibility or opacity) through native history, undoable. " +
+              "A hidden layer has no visual effect. Returns changed:false when the value already matches. " +
+              "Requires an open model.",
+              new[] { "transferable", "image", "node", "key", "value" }, new[] { "transferable", "image", "node", "key", "value" },
+              new()
+              {
+                  ["transferable"] = P("string", "Transferable id from texture_layers()."),
+                  ["image"] = P("string", "Image id from texture_layers()."),
+                  ["node"] = P("string", "Layer node id from texture_layers()."),
+                  ["key"] = EnumSchema("Layer property.", "name", "visibility", "opacity"),
+                  ["value"] = P("string", "Name text, boolean, or opacity 0..1 as a string."),
+              }),
+
+            T("undo",
+              "Undo the top entry of the shared native editing history (what Ctrl+Z steps). All plugin texture and " +
+              "parameter mutations are native history entries — but so are the user's manual edits, so this steps back " +
+              "whatever is on top, not just plugin changes. Reports ok:false when there is nothing to undo. " +
+              "Requires an open model.",
+              Array.Empty<string>(), Array.Empty<string>(), new()),
+
+            T("redo",
+              "Redo the next entry of the shared native editing history (what Ctrl+Y steps). Reports ok:false when " +
+              "there is nothing to redo. Requires an open model.",
+              Array.Empty<string>(), Array.Empty<string>(), new()),
+
             T("batch",
               "Run several operations sequentially in one call. operations is an array of {method, arguments}: method is " +
               "any tool name (including help), and arguments is an OBJECT of named arguments using exactly the same keys as " +

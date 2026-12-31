@@ -59,6 +59,9 @@ public static class CommandDispatcher
         "camera", "screenshot",
         "haircustom", "create_custom_preset",
         "import_custom_preset", "export_custom_preset",
+        "undo", "redo",
+        "texture_groups", "texture_layers", "texture_begin_edit", "texture_export",
+        "texture_import", "texture_recolor", "texture_set_layer",
     };
 
     public static Task<CommandResult> Submit(string method, string[] args)
@@ -142,6 +145,15 @@ public static class CommandDispatcher
         ["create_custom_preset"] = PresetHandlers.CreateCustom,
         ["import_custom_preset"] = CustomItemHandlers.Import,
         ["export_custom_preset"] = CustomItemHandlers.Export,
+        ["undo"] = HistoryHandlers.Undo,
+        ["redo"] = HistoryHandlers.Redo,
+        ["texture_groups"] = TextureHandlers.Groups,
+        ["texture_layers"] = TextureHandlers.Layers,
+        ["texture_begin_edit"] = TextureHandlers.BeginEdit,
+        ["texture_export"] = TextureHandlers.Export,
+        ["texture_import"] = TextureHandlers.Import,
+        ["texture_recolor"] = TextureHandlers.Recolor,
+        ["texture_set_layer"] = TextureHandlers.SetLayer,
         ["hook"] = DebugHandlers.Hook,
         ["unhook"] = DebugHandlers.Unhook,
         ["hooks"] = DebugHandlers.HooksList,
