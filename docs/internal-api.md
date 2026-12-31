@@ -161,6 +161,40 @@ Key methods (public):
 
 History: `VRoid.Studio.EditRootScreen.ViewModel.Undo()/Redo()/Save()/SaveAs()/EnterToVRMExport()/EnterToPhotoBooth()`.
 
+
+### 6.1 Native commands, textures and history
+
+The engine's editing operations are command objects executed through `ExecuteSyncCommand` against
+the active model; undo/redo are entries of the same history (`EditRootScreen.ViewModel.Undo()/Redo()`).
+The plugin reaches the context through the hooked engine model's `Context` property and constructs
+commands by reflection (`Editor/NativeCommands.cs`), so no new typed VRoid assembly references are
+needed. Commands are reflection-verified against the IL2CPP type system at runtime; IL2CPP-native
+collections must be built as typed native lists, because managed enumerables are not marshalled.
+
+Texture architecture as observed at runtime:
+
+- `TransferableGroup` (clothing piece, skin region, face part) contains `Transferable`s; ids are
+  per-session. `Context.GetActiveTransferableGroupInfo(groupId)` gives the group's `Type`
+  (`TransferableGroupType.N00.Level1.*`).
+- Stock/preset items are **asset-backed**: `GetEditableImagePathsForTransferableQuery` returns no
+  images. The editor's Edit flow converts them: `BeginClothingAdvancedEditCommand(transferableIds,
+  groupId, layerName)` for clothing. Conversion is itself an undoable history entry.
+- Editable images carry `RasterLayer`s addressed by an `EditableImageRasterLayerPath`
+  (transferableId + imageId + layerNodeId). Content reads/writes go through
+  `GetRasterLayerContentQuery` / `SetRasterLayerContentCommand` / `AddRasterLayerCommand`,
+  layer properties through `SetRasterLayer*Command` variants. All are history commands, so every
+  texture mutation is undoable exactly like manual editing.
+- **Skin is special.** FaceSkin/BodySkin textures do not become editable through the clothing
+  command. The texture editor resolves them through its own static category metadata
+  (`TextureEditor.ViewModel.s_category2TextureInfo`, keyed by group type) and converts with
+  `BeginAdvancedEditCommand` using a skin-specific `SkinTextureKey` built by
+  `SkinTextureInfo.CreateMakeImageEditable(false)`, producing one `Original skin` layer. The
+  plugin's prepare flow (ported from upstream PR #9) resolves the image through
+  `AdvancedEdit.GetCommonQuery` and validates the one-group/one-image invariants before mutating.
+- `VRoidCoreModelUpdater` on 2.14.0 is a Mux-framework object (`Behaviour`1`/`Component`1` chain),
+  not a Unity scene component; it cannot be located with `UnityEngine.Object.FindObjectsOfType`.
+  Batch rebuild coalescing by disabling it (possible in the 2.17.x lineage) does not apply here.
+
 ## 7. Expression Editor (special case)
 
 Belongs to `VRoid.Studio.FaceEditor.ViewModel` (not to the category tree). Structure:

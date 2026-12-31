@@ -160,7 +160,10 @@ switches sections and compares fixed window-region hashes.
 `tools/api-tests/api_tests.py` (stdlib only) runs against an already-running app and covers what an
 in-plugin test cannot (an in-process MCP call would deadlock on the shared queue): protocol
 negotiation, concurrency/batch queue semantics, guards, the end-to-end "change → screenshot
-changed" render check, argument stress and error handling.
+changed" render check, argument stress and error handling. The `textures` suite covers the
+texture-layer pipeline (inventory, begin-edit conversion, export/import roundtrip, undo/redo
+restoration, skin prepare) plus `body_height` and `set_params` batch validation; texture facts are
+documented in `docs/texture-validation.md` and `docs/texture-pipeline.md`.
 
 ```bash
 python3 tools/api-tests/api_tests.py --model <absolute-path.vroid>   # all suites

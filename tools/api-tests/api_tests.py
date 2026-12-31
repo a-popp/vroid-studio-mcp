@@ -114,6 +114,82 @@ def decode_png_rgb(data):
     return width, height, b"".join(rows)
 
 
+PNG_SIG = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+
+def encode_png_rgba(width, height, rgba):
+    """Encode raw RGBA bytes as an 8-bit non-interlaced PNG with stdlib only (filter type 0)."""
+    def chunk(kind, payload):
+        body = kind + payload
+        return len(payload).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+    stride = width * 4
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        raw.extend(rgba[y * stride:(y + 1) * stride])
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
+    return PNG_SIG + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+
+def decode_png_rgba_pixels(data):
+    """Decode an 8-bit non-interlaced RGBA PNG (color type 6) into (width, height, bytearray RGBA),
+    handling all standard row filters. Used for texture-layer roundtrips where alpha matters."""
+    if not data.startswith(PNG_SIG):
+        raise Fail("not a PNG")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    compressed = bytearray()
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        payload = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width = int.from_bytes(payload[0:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            bit_depth, color_type, _c, _f, interlace = payload[8:13]
+        elif kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color_type != 6 or interlace != 0:
+        raise Fail(f"unsupported PNG for rgba decode depth={bit_depth} type={color_type}")
+    channels = 4
+    stride = width * channels
+    raw = zlib.decompress(bytes(compressed))
+    out = bytearray(width * height * channels)
+    prev = bytearray(stride)
+    offset = 0
+    for y in range(height):
+        filter_type = raw[offset]
+        row = bytearray(raw[offset + 1:offset + 1 + stride])
+        offset += 1 + stride
+        if filter_type == 1:
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 0xff
+        elif filter_type == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xff
+        elif filter_type == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + ((left + prev[i]) // 2)) & 0xff
+        elif filter_type == 4:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xff
+        elif filter_type != 0:
+            raise Fail(f"unsupported PNG filter {filter_type}")
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    return width, height, out
+
+
 def png_difference(before, after, threshold=8):
     """Return differing-pixel statistics for two same-sized screenshot PNG byte strings."""
     wb, hb, pb = decode_png_rgb(before)
@@ -858,6 +934,187 @@ class Harness:
         self.check("misuse.batch.named-ok", (not err) and '"ok":true' in (text or "").replace(" ", ""), (text or "")[:110])
         self.tcp_line("main_menu true")
 
+    def suite_textures(self):
+        print("[textures] layer inventory, roundtrip, undo/redo, skin prepare, batch params")
+        if not self.model:
+            self.info("skipped (pass --model)")
+            return
+        self.ensure_model_select()
+        self.tool_ok("open", {"path": self.model})
+
+        # group inventory is non-empty and carries the skin types
+        groups = json.loads(self.tool_ok("texture_groups"))
+        self.check("groups.non-empty", len(groups) > 10, f"{len(groups)} groups")
+        types = {g["type"].split(".")[-1] for g in groups}
+        self.check("groups.skin-present", "FaceSkin" in types and "BodySkin" in types)
+
+        # pick the first clothing group with an active item
+        clothing = None
+        for g in groups:
+            if g["type"].split(".")[-1] not in ("Tops", "Onepiece", "Bottoms", "InnerTop"):
+                continue
+            layers = json.loads(self.tool_ok("texture_layers", {"group": g["id"]}))
+            if any(t.get("transferable") for t in layers):
+                clothing = (g, layers)
+                break
+        if clothing is None:
+            raise Fail("no clothing group with an active item in this model")
+        cgroup, layers0 = clothing
+        leaf = cgroup["type"].split(".")[-1]
+
+        # preset clothing starts uneditable; begin_edit converts it (undoable editor flow)
+        images0 = sum(len(t.get("images", [])) for t in layers0)
+        self.check("clothing.preset-unprepared", images0 == 0, f"{leaf}: {images0} images before conversion")
+        r = json.loads(self.tool_ok("texture_begin_edit", {"group": cgroup["id"]}, timeout=max(self.timeout, 90)))
+        self.check("clothing.begin-edit-ok", r.get("ok") is True, r)
+        layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+        entry = next((t for t in layers if t.get("images")), None)
+        self.check("clothing.editable-after", entry is not None, f"{len(layers)} transferables")
+        tr = entry["transferable"]
+        img = entry["images"][0]["image"]
+        node = entry["images"][0]["layers"][0]["node"]
+        count0 = len(entry["images"][0]["layers"])
+
+        tmp = tempfile.mkdtemp(prefix="vroidtex-")
+        try:
+            # export writes a valid PNG plus a self-describing sidecar, and refuses overwrite
+            out = os.path.join(tmp, "layer.png")
+            r = json.loads(self.tool_ok("texture_export", {
+                "transferable": tr, "image": img, "node": node, "path": out, "meta": True}))
+            self.check("export.dims", r.get("width") == 1024 and r.get("height") in (1024, 2048), r)
+            self.check("export.sidecar", os.path.exists(out + ".json"), r.get("meta_path"))
+            meta = json.loads(open(out + ".json", encoding="utf-8").read())
+            self.check("export.sidecar-keys", meta.get("node") == node and meta.get("width") == r.get("width"))
+            err, text = self.tool_text("texture_export", {"transferable": tr, "image": img, "node": node, "path": out})
+            self.check("export.overwrite-refused", err and "overwrite" in text, text)
+            err, text = self.tool_text("texture_export", {"transferable": tr, "image": img, "node": node, "path": out + ".bmp"})
+            self.check("export.png-only", err and ".png" in text, text)
+
+            # a re-export of the unmodified layer is bit-identical (data-level roundtrip stability)
+            out2 = os.path.join(tmp, "layer2.png")
+            self.tool_ok("texture_export", {"transferable": tr, "image": img, "node": node, "path": out2})
+            same = open(out, "rb").read() == open(out2, "rb").read()
+            self.check("export.bit-identical", same)
+
+            # import a visibly modified copy; the preview must change
+            w, h, rgba = decode_png_rgba_pixels(open(out, "rb").read())
+            for y in range(h // 4, h // 4 + min(64, h // 8)):
+                for x in range(w // 4, w // 4 + min(64, w // 8)):
+                    i = (y * w + x) * 4
+                    rgba[i] = 255 - rgba[i]
+                    rgba[i + 3] = 255
+            mod = os.path.join(tmp, "layer-mod.png")
+            open(mod, "wb").write(encode_png_rgba(w, h, rgba))
+            self.tool_ok("camera", {"action": "frame", "region": "upper"})
+            png_orig = self.stable_png()
+            before = hashlib.sha256(png_orig).hexdigest() if png_orig else None
+            r = json.loads(self.tool_ok("texture_import", {
+                "transferable": tr, "image": img, "node": node, "path": mod}, timeout=max(self.timeout, 90)))
+            self.check("import.ok", r.get("ok") is True and r.get("width") == w, r)
+            after = self.stable_sha()
+            self.check("import.visual-change", before != after, f"{str(before)[:8]} vs {str(after)[:8]}")
+
+            # wrong dimensions are rejected on replace; nothing applied
+            small = os.path.join(tmp, "small.png")
+            open(small, "wb").write(encode_png_rgba(16, 16, bytearray(16 * 16 * 4)))
+            err, text = self.tool_text("texture_import", {"transferable": tr, "image": img, "node": node, "path": small})
+            self.check("import.dim-mismatch", err and "differs from layer" in text, text)
+
+            # a bad node error is actionable
+            err, text = self.tool_text("texture_import", {"transferable": tr, "image": img, "node": "deadbeef", "path": mod})
+            self.check("import.bad-node-actionable", err and "texture_layers" in text, text)
+
+            # import as a new layer increments the layer count
+            r = json.loads(self.tool_ok("texture_import", {
+                "transferable": tr, "image": img, "as_new_layer": True, "path": mod}, timeout=max(self.timeout, 90)))
+            self.check("import-newlayer.ok", r.get("ok") is True and r.get("as_new_layer") is True, r)
+            layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+            entry = next(t for t in layers if t.get("images"))
+            self.check("import-newlayer.count", len(entry["images"][0]["layers"]) == count0 + 1,
+                       f"{len(entry['images'][0]['layers'])} vs {count0 + 1}")
+
+            # undo reverses the newest change first; redo re-applies it
+            png_modified = self.stable_png()
+            self.tool_ok("undo")
+            layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+            entry = next(t for t in layers if t.get("images"))
+            self.check("undo.newlayer-removed", len(entry["images"][0]["layers"]) == count0)
+            self.tool_ok("undo")
+            png_undone = self.stable_png()
+            diff = png_difference(png_undone, png_orig, threshold=8)
+            self.check("undo.visual-restore", not diff["size_changed"] and diff["fraction"] < 0.0001,
+                       f"undone vs original differ in {diff['fraction']:.5f} of pixels")
+            self.tool_ok("redo")
+            self.tool_ok("redo")
+            layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+            entry = next(t for t in layers if t.get("images"))
+            self.check("redo.newlayer-back", len(entry["images"][0]["layers"]) == count0 + 1)
+            st = self.tcp_state()
+            self.check("state.undo-flags", st.get("can_undo") is True, {k: st.get(k) for k in ("can_undo", "can_redo")})
+
+            # recolor reports real pixel counts; set_layer visibility changes the preview
+            top_node = entry["images"][0]["layers"][-1]["node"]
+            r = json.loads(self.tool_ok("texture_recolor", {
+                "transferable": tr, "image": img, "node": top_node, "r": 0.5, "g": 0.5, "b": 0.5}, timeout=max(self.timeout, 90)))
+            self.check("recolor.pixels", r.get("ok") is True and r.get("opaque_pixels", 0) > 1000, r)
+            pre = self.stable_sha()
+            self.tool_ok("texture_set_layer", {"transferable": tr, "image": img, "node": top_node, "key": "visibility", "value": "false"})
+            post = self.stable_sha()
+            self.check("set-layer.visual-toggle", pre != post)
+            self.tool_ok("texture_set_layer", {"transferable": tr, "image": img, "node": top_node, "key": "visibility", "value": "true"})
+            # leave the history position clean for the skin half of the suite
+            for _ in range(8):
+                r = json.loads(self.tool_ok("undo"))
+                if not r.get("ok"):
+                    break
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # skin: unprepared inventory is empty, prepare adds exactly the 'Original skin' layer,
+        # and undoing the prepare returns the skin to its asset-backed state
+        face = next(g for g in groups if g["type"].endswith(".FaceSkin"))
+        layers = json.loads(self.tool_ok("texture_layers", {"group": face["id"]}))
+        before_imgs = sum(len(t.get("images", [])) for t in layers)
+        r = json.loads(self.tool_ok("texture_begin_edit", {"group": face["id"]}, timeout=max(self.timeout, 90)))
+        self.check("skin.prepare-ok", r.get("ok") is True and r.get("target") == "face", r)
+        self.check("skin.prepare-report", r.get("already_prepared") is (before_imgs > 0), r)
+        layers = json.loads(self.tool_ok("texture_layers", {"group": face["id"]}))
+        imgs = [im for t in layers for im in t.get("images", [])]
+        self.check("skin.one-image", len(imgs) == 1, f"{len(imgs)} images")
+        if imgs:
+            names = [l.get("name") for l in imgs[0].get("layers", [])]
+            self.check("skin.original-layer", "Original skin" in names, names)
+        self.tool_ok("undo")
+        layers = json.loads(self.tool_ok("texture_layers", {"group": face["id"]}))
+        after_imgs = sum(len(t.get("images", [])) for t in layers)
+        self.check("skin.undo-unprepares", after_imgs == before_imgs, f"{after_imgs} vs {before_imgs}")
+        self.tool_ok("redo")
+
+        # body_height reads the editor's own view model
+        r = json.loads(self.tool_ok("body_height"))
+        self.check("height.value", 100 < float(r.get("value", 0)) < 250, r)
+        self.check("height.label", str(r.get("label", "")).endswith("cm"), r.get("label"))
+
+        # set_params: validate-first batching. A bad selector anywhere rejects the whole batch;
+        # duplicates are rejected; a valid batch applies and reads back.
+        self.tool_ok("enter", {"section": "Face", "category": "Face Sets", "view": "keep"})
+        err, text = self.tool_text("set_params", {"section": "Face", "category": "Face Sets", "changes": json.dumps([
+            {"selector": "Eye Size X", "value": 0.4},
+            {"selector": "No Such Parameter XYZ", "value": 0.1}])})
+        self.check("batch.validate-first", err and "no parameter setters called" in text, text)
+        err, text = self.tool_text("set_params", {"section": "Face", "category": "Face Sets", "changes": json.dumps([
+            {"selector": "Eye Size X", "value": 0.4},
+            {"selector": "Face/Face Sets/Eye Size X", "value": 0.5}])})
+        self.check("batch.duplicate-rejected", err and "duplicate" in text, text)
+        r = json.loads(self.tool_ok("set_params", {"section": "Face", "category": "Face Sets", "changes": json.dumps([
+            {"selector": "Eye Size X", "value": 0.35},
+            {"selector": "Eye Size Y", "value": -0.25}])}, timeout=max(self.timeout, 90)))
+        self.check("batch.applies", r.get("count") == 2 and "native_rebuilds_suppressed" in r, r)
+        rb = json.loads(self.tool_ok("enter", {"section": "Face", "category": "Face Sets", "view": "keep"}))
+        vals = {p["label"]: p["value"] for p in rb["parameters"]}
+        ok = abs(float(vals.get("Eye Size X", 99)) - 0.35) < 1e-3 and abs(float(vals.get("Eye Size Y", 99)) + 0.25) < 1e-3
+        self.check("batch.readback", ok, {k: vals.get(k) for k in ("Eye Size X", "Eye Size Y")})
+
     SUITES = {
         "protocol": "suite_protocol",
         "security": "suite_security",
@@ -866,6 +1123,7 @@ class Harness:
         "guards": "suite_guards",
         "fileops": "suite_fileops",
         "render": "suite_render",
+        "textures": "suite_textures",
         "stress": "suite_stress",
         "misuse": "suite_misuse",
     }

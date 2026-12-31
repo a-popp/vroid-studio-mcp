@@ -34,6 +34,15 @@ current maintenance.
   name; the plugin fixes these in the interface.
 - **Secure-by-default local control** — loopback-only listeners, a generated machine-local bearer
   credential, browser Origin/CORS rejection, Host validation, and request/connection limits.
+- **Texture-layer editing** — export clothing and skin texture layers as lossless PNGs, reimport them
+  after editing in any external tool, recolor in place with shading preserved, and manage layer
+  visibility/opacity. Face/body skin converts to editable layers through the editor's own prepare
+  flow. Designed for agentic paint pipelines (see `docs/texture-pipeline.md`).
+- **Native undo/redo** — texture edits, parameter changes and conversions are ordinary entries of the
+  editor's own history, so undo/redo roll them back exactly like manual work.
+- **Batch parameter edits** — `set_params` validates a whole batch before touching the model, so a
+  malformed entry never produces a half-applied edit; `body_height` exposes the editor's own height
+  readout.
 
 ## How it works
 
@@ -165,6 +174,10 @@ developer, authentication, and limit settings remain file-only.
 - [docs/architecture.md](docs/architecture.md) — how the plugin is built and how to extend it.
 - [SECURITY.md](SECURITY.md) — security posture, credential handling, and reporting.
 - [docs/quirks.md](docs/quirks.md) — engine behaviours that are easy to get wrong.
+- [docs/texture-pipeline.md](docs/texture-pipeline.md) — the external texture-pipeline contract
+  (roundtrip guarantees, session-local ids, UV probing, generator integration).
+- [docs/texture-validation.md](docs/texture-validation.md) — validation evidence for the texture
+  tools, undo/redo, batch parameters and skin prepare.
 - [docs/macos.md](docs/macos.md) — macOS status.
 - [AGENTS.md](AGENTS.md) — build/test workflow and conventions.
 

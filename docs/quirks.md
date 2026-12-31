@@ -211,6 +211,28 @@ those expected exceptions from failures during normal editing.
   selecting a dress clears the top/bottom, and selecting a top or bottom removes the dress. Each slot remembers its item:
   `enter Tops` after selecting Bottoms still returns the top.
 
+## Texture layers and native history
+
+- **Texture ids are session-local.** Transferable/image/layer-node ids are regenerated every time
+  the model is opened. Never persist them as addresses; re-resolve through
+  `texture_groups`/`texture_layers` each session. The export sidecar records them only as a
+  within-session join key (see `docs/texture-pipeline.md`).
+- **Asset-backed vs editable.** Stock/preset items list transferables with empty `images` until
+  `texture_begin_edit` converts them; the conversion is undoable editor behaviour, not a bug in the
+  inventory. Skin never converts through the clothing path — use the same `texture_begin_edit`,
+  which dispatches skin groups to the prepare flow automatically.
+- **Errors carry IL2CPP stack traces.** A stale layer id error starts with an actionable message
+  (`refresh texture_layers for current ids`) followed by the native stack trace. Match on the
+  prefix.
+- **Recolor is alpha-preserving multiply by default.** Shading and folds survive because the blend
+  is multiplicative over existing pixels; `opaque_pixels` in the result tells how much real content
+  was touched.
+- **Repeated begin_edit is not idempotent in history terms.** Each repeat pushes an entry with no
+  further effect (mirroring the editor); undo walking must account for the extra steps.
+- **The model updater is not a Unity object on 2.14.0.** See internal-api 6.1: batch rebuild
+  suppression can never engage, and `set_params` reports `native_rebuilds_suppressed:false`
+  honestly.
+
 ## Presets
 
 - Selection — `PresetOptionViewModel.set_IsSelected(true)` (it itself calls `_presetSelectAction` with

@@ -271,6 +271,22 @@ named keys from each tool schema. In particular, `select_preset` names its prese
   second `enter`.
 - `set_param(...)` — the single setter for numeric/combined and color values; the global `path` from
   `enter` is preferred, `index` is short-lived.
+- `set_params(section, category, changes)` — validate-then-apply batch of up to 64 same-category
+  changes. `changes` is a JSON array string of `{"selector", "value"}` entries, where `selector` uses
+  the same addressing as `set_param`. Every selector and value is validated before the first setter
+  runs, so a malformed, unknown, or duplicate entry rejects the whole batch and no parameter is
+  touched (`...; no parameter setters called`). A setter that fails mid-apply reports the honest
+  applied prefix plus `failed_index`. While the setters run the plugin attempts to hold the native
+  model updater so the engine coalesces the batch into one rebuild; the result carries
+  `native_rebuilds_suppressed` honestly (`false` when no updater could be held — on 2.14.0 the
+  updater is not a Unity scene object, so suppression is never reported there) plus
+  `model_rebuild_observed`. Blocking.
+- `body_height` — the editor's own height readout: `{value (centimeters), label, unit_label,
+  property_label}`. Requires the model to be open and idle.
+- `undo` / `redo` — the editor's native history, one entry per call. Texture-layer operations,
+  preset and parameter edits are all ordinary native history entries and undo exactly like manual
+  editor work. Returns `{ok, can_undo, can_redo}`; `ok:false` with `nothing to undo/redo` at the end
+  of the stack. `state` carries the same `can_undo`/`can_redo` flags.
 - `create_custom_preset(section, category, name)` — create a named custom preset (a Custom sub-tab
   item) in one call; `name` is applied through the dialog-free registry rename, so it gets a
   meaningful identifier immediately. Returns `{section, category, id, name, kind:"custom", renamed}`
@@ -352,6 +368,58 @@ named keys from each tool schema. In particular, `select_preset` names its prese
 - **`help(topic?)`** (MCP) — detailed client guidance for `outfit`, `presets`, `hair`, `colors`,
   `values`, `tabs`, `camera`, `sessions`, or `paths`. With no topic it returns the topic list;
   an unknown topic also returns that list rather than an error. Read-only and model-independent.
+
+## Texture layers
+
+Every piece of clothing and every skin/face part in a model carries its textures as transferable
+resources. Stock and preset items are **asset-backed**: their pixel data lives in the shared asset
+and cannot be edited in place. The editor's own texture editor converts them on first use into
+**editable images** with raster layers, and this API exposes exactly that flow. All texture mutation
+commands go through the native history command system, so they are ordinary undoable editor edits —
+`undo`/`redo` roll them back and forward exactly like manual work.
+
+Identifiers come from the inventory and are **session-local**: transferable/image/node ids are
+stable within one open-model session but are regenerated when the model is reopened (see
+`docs/quirks.md`). Never hardcode them; resolve them through `texture_groups`/`texture_layers`
+each session. Layer error messages are deliberately actionable when an id goes stale.
+
+- `texture_groups` → `[{id, type, resource}]` — every transferable group of the active model
+  (clothing, hair, skin, face parts). `type` is the engine's enum path, e.g.
+  `TransferableGroupType.N00.Level1.Tops`; face/body skin end in `.FaceSkin`/`.BodySkin`.
+- `texture_layers(group)` → per-transferable inventory: `[{transferable, type, images: [{image,
+  editable, layers: [{node, name, opacity, visible, blend_mode}]}]}]`. A group whose items are still
+  asset-backed lists its transferables with empty `images`.
+- `texture_begin_edit(group)` — convert the group to editable layers, the same conversion the
+  texture editor's Edit flow performs. Clothing uses the clothing conversion; face/body skin are
+  dispatched to the skin prepare flow automatically, which creates the single `Original skin` layer
+  (resolved and validated through the texture editor's own category metadata). Undoable; repeating
+  it adds a history entry without further effect. Skin returns
+  `{ok, target, already_prepared, transferable, group}`.
+- `texture_export(transferable, image, node, path, overwrite?, meta?)` — write one raster layer as a
+  PNG (RGBA). `path` must end in `.png`; the command refuses to overwrite an existing file unless
+  `overwrite=true`. With `meta=true` it also writes a self-describing `<path>.json` sidecar
+  (`{transferable, image, node, width, height, exported_utc}`) for pipeline roundtrips — treat the
+  ids in it as session-local. Re-exporting an unmodified layer is bit-identical, so a
+  paint/edit/reimport loop roundtrips losslessly. Returns `{ok, path, width, height, bytes,
+  meta_path}`.
+- `texture_import(transferable, image, node?, path, as_new_layer?)` — replace a layer's pixels with
+  a PNG, or stack it as a new layer above the existing content (`as_new_layer=true`, no `node`).
+  Replace mode requires exact dimension equality; use a resampled copy or `as_new_layer` otherwise.
+  Input validation is strict: PNG signature and IHDR, dimensions 1..4096 per side and at most 16
+  megapixels, 64 MiB input cap, and the decoded size must match the header. Undoable. Returns `{ok,
+  width, height, as_new_layer}`.
+- `texture_recolor(transferable, image, node, r, g, b, mode?, strength?)` — recolor a layer in
+  place, preserving alpha: in the default `multiply` mode shading, folds and shadows survive the
+  recolor. `r/g/b` are 0..1 floats, `strength` blends the effect. Reports `opaque_pixels` so a
+  client can sanity-check that it touched real content. Undoable.
+- `texture_set_layer(transferable, image, node, key, value)` — change one layer property through
+  native history: `name` (text), `visibility` (`true`/`false`), or `opacity` (0..1). Returns
+  `changed:false` when the value already matches. Undoable.
+
+The complete validated loop for agentic texture work is: `texture_groups` → pick group →
+`texture_begin_edit` → `texture_export` (with `meta`) → edit the PNG with any external tool →
+`texture_import` (`as_new_layer` to keep the original) → screenshot → iterate, with `undo` as the
+safety net. See `docs/texture-pipeline.md` for the external-pipeline contract this is designed for.
 
 ## Camera
 
