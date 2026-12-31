@@ -161,7 +161,10 @@ def main():
             findings.append(f"largefile: {path}: {size_kb} KiB exceeds the {LARGE_FILE_KB} KiB threshold")
 
     for f in findings:
-        print("FAIL " + f)
+        if f.startswith("secrets:"):
+            print("FAIL secrets: [redacted sensitive finding]")
+        else:
+            print("FAIL " + f)
     if args.verbose or findings:
         print(f"hygiene: {scanned} files scanned, {len(findings)} finding(s)")
     return 1 if findings else 0
