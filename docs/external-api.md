@@ -492,6 +492,7 @@ Raw `resourceName`/`itemId` stay on the developer surface (identifier parsing �
   whose terminator is not flushed under Wine on non-keep-alive connections — the client hangs,
   connections leak, and the listener stops accepting after roughly 140 sequential requests
   (covered by `protocol` → `sequential-300`).
-- **Undo/redo** exists in the engine history (`Context`) but is not exposed yet.
+- **Undo/redo** is exposed (`undo`/`redo`, with `can_undo`/`can_redo` on `state`) as one native
+  history entry per call — see the texture-layer section for what that covers.
 - `IsChecked` (`ColorViewModelBase`) toggles an overlay (`*_OverlayColorDisableFlag`); the UI has
   almost no explicit checkboxes, and it is not needed for the current surface.

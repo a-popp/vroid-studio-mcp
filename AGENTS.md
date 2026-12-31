@@ -215,11 +215,12 @@ python3 tools/api-tests/api_tests.py --suite protocol --list
 `--model` is required (pass `''` to skip model-dependent suites/checks). Use an absolute host path: `open` is
 resolved by the app process, not by the harness's working directory. Exit code is non-zero on failure.
 
-The hardened server requires authentication. Pass `--token <token>` or set `VROID_MCP_TOKEN` in the
-environment before running the harness. Do not print or commit the machine-local value; load it into
-the environment inside a wrapper script if it must come from the app's local config. For TCP probes
-the harness performs the explicit `auth` handshake with the same credential, and the `security` suite
-additionally verifies wrong and missing credentials with generated invalid values.
+The hardened server requires authentication. Pass `--token <token>` or set `VROID_MCP_TOKEN`; when
+neither is present the harness reads the machine-local plugin configuration itself (search order:
+`$GAME_DIR`, `run/game` in the checkout, then the standard Steam install path) and never prints the
+value. `tools/tcp_cmd.py` resolves the credential the same way. Do not print or commit the value.
+For TCP probes the harness performs the explicit `auth` handshake with the same credential, and the
+`security` suite additionally verifies wrong and missing credentials with generated invalid values.
 
 ## Nuances that most often break things
 

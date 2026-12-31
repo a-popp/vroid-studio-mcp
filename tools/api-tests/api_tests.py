@@ -987,6 +987,20 @@ class Harness:
         # preset clothing starts uneditable; begin_edit converts it (undoable editor flow)
         images0 = sum(len(t.get("images", [])) for t in layers0)
         self.check("clothing.preset-unprepared", images0 == 0, f"{leaf}: {images0} images before conversion")
+
+        # operations against the unprepared group error cleanly instead of mutating state:
+        # no editable image exists yet, so export/recolor/set_layer must fail, and the group
+        # must remain exactly as asset-backed as before.
+        tr0 = layers0[0]["transferable"]
+        bogus = {"transferable": tr0, "image": "no-such-image", "node": "no-such-node"}
+        err, text = self.tool_text("texture_export", dict(bogus, path=os.path.join(tempfile.gettempdir(), "vroid-unprepared-probe.png")))
+        self.check("unprepared.export-errors", err, text[:160])
+        err, text = self.tool_text("texture_recolor", dict(bogus, r=1, g=0, b=0))
+        self.check("unprepared.recolor-errors", err, text[:160])
+        err, text = self.tool_text("texture_set_layer", dict(bogus, key="visibility", value="false"))
+        self.check("unprepared.setlayer-errors", err, text[:160])
+        still = sum(len(t.get("images", [])) for t in json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]})))
+        self.check("unprepared.state-intact", still == 0, f"{still} images after rejected operations")
         r = json.loads(self.tool_ok("texture_begin_edit", {"group": cgroup["id"]}, timeout=max(self.timeout, 90)))
         self.check("clothing.begin-edit-ok", r.get("ok") is True, r)
         layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))

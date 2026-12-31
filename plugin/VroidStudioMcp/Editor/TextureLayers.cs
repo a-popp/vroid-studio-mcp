@@ -326,7 +326,13 @@ internal static class TextureLayers
     internal static object SetLayer(object context, object model, string transferable, string image, string node, string key, string value)
     {
         var lp = LayerPath(transferable, image, node);
-        var parameters = NativeCommands.Query("GetEditableImageLayerTreeParameterSetQuery", model, lp);
+        object parameters;
+        try { parameters = NativeCommands.Query("GetEditableImageLayerTreeParameterSetQuery", model, lp); }
+        catch (Exception e)
+        {
+            throw new ArgumentException(
+                $"layer node '{node}' is not readable; refresh texture_layers for current ids ({NativeCommands.Unwrap(e).Message})");
+        }
         string property; object parsed;
         switch ((key ?? "").ToLowerInvariant())
         {

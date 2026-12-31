@@ -29,9 +29,13 @@ verify each one on the rendered frame. Never change a parameter without a define
   are shared across all non-Base Hairstyle tabs. Set each once and keep them consistent.
 - Dependency order: body -> face -> hair -> outfit. Body proportions determine clothing fit, and
   some clothing sliders are body/bodysuit fitting. Dressing before shaping causes clipping.
-- Save checkpoints (separate files) after each major stage. There is no undo exposed; a checkpoint
-  is the only revert.
-- Clothing colours cannot be changed. Select clothing by visual preview, not by name or code.
+- Save checkpoints (separate files) after each major stage. `undo`/`redo` exist as native editor
+  history and cover parameter, preset and texture edits exactly, but a checkpoint file survives
+  closing the model — history does not.
+- Clothing colours have no parametric sliders. The texture layer of a clothing piece can be
+  recolored in place (`texture_recolor`, shading preserved) or exported, repainted externally
+  and reimported — see the texture-layer tools. Select clothing by visual preview, not by name
+  or code.
 
 ## Camera as an inspection tool
 

@@ -42,6 +42,9 @@ plugin/VroidStudioMcp/
     Screenshot.cs           // 3D-viewport RT (NormalLayerCamera), PNG, ShotHash
     Thumbnails.cs           // engine thumbnail/preset-preview capture helpers
     Files.cs                // Open/Save/QuitClean + dirty flag/current model path
+    NativeCommands.cs       // reflection construction/execution of engine history commands (undoable)
+    TextureLayers.cs        // texture group/layer inventory, begin-edit dispatch, export/import/recolor
+    SkinTextures.cs         // face/body skin prepare flow (asset-backed -> editable 'Original skin')
     Catalog.cs              // catalog dumps (dump_artifacts)
     MessagesI18n.cs         // overlay for engine string substitution + message table dump
     SettingsUi.cs           // injection of the MCP section into the standard settings dialog
@@ -57,7 +60,10 @@ plugin/VroidStudioMcp/
       CategoryHandlers.cs   // categories/enter (+ auto-framing of the camera)
       PresetHandlers.cs     // presets/presets_full/select_preset/preset_preview_*
       CustomItemHandlers.cs // import_custom_preset/export_custom_preset
-      ParamHandlers.cs      // set_param
+      ParamHandlers.cs      // set_param/set_params (validate-first batch)
+      BodyHandlers.cs       // body_height
+      HistoryHandlers.cs    // undo/redo
+      TextureHandlers.cs    // texture_groups/layers/begin_edit/export/import/recolor/set_layer
       CameraHandlers.cs     // camera
       RenderHandlers.cs     // renderprobe/rendermaasa/renderscale developer probes
       ScreenshotHandlers.cs // screenshot/ui_screenshot

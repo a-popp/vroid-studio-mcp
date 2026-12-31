@@ -5,7 +5,7 @@ Validation of the texture-layer API (`texture_groups`/`texture_layers`/`texture_
 `body_height` and `set_params`, performed live against VRoid Studio 2.14.0 on Windows with the
 hardened fork. Two independent layers of evidence exist: the interactive validation recorded here,
 and the repeatable `textures` suite of the external harness (`tools/api-tests/api_tests.py`), which
-passes 34/34 checks and re-proves the core claims on every run.
+passes 49/49 checks and re-proves the core claims on every run.
 
 ## Harness coverage (repeatable)
 
@@ -27,6 +27,14 @@ passes 34/34 checks and re-proves the core claims on every run.
 - face skin prepare creates exactly one image with the `Original skin` layer, reports
   `already_prepared:false` on first use, and undoing the prepare returns skin to its
   asset-backed state (zero images);
+- `texture_set_layer` `name` and `opacity` apply and read back exactly, and a no-op change is
+  reported as such;
+- `overwrite=true` permits re-export over an existing file, while the default still refuses;
+- a malformed group id passed to `texture_begin_edit` errors cleanly;
+- export, recolor and set-layer against an unprepared (asset-backed) group error without
+  mutating state — the group is verified still asset-backed afterwards;
+- body skin prepare mirrors face skin exactly: one image, `already_prepared:false` then `true`
+  on repeat (a true no-op adding no history entry), undo returning to zero images;
 - `body_height` returns a plausible value with a `cm` label;
 - `set_params` rejects a batch containing one bad selector without touching any parameter
   (`no parameter setters called`), rejects duplicate selectors, applies a valid batch
@@ -87,7 +95,8 @@ Unity object. Consequences:
 
 - Error messages for stale layer ids embed the engine's IL2CPP stack trace after the actionable
   message. Noisy but harmless; the actionable prefix is what clients should match on.
-- `begin_edit` is intentionally not idempotent in history terms: repeating it adds a history entry
-  with no further effect, exactly like the editor's own conversion flow.
+- Repeated `begin_edit` differs by group kind: on clothing each repeat adds a history entry with
+  no further effect, exactly like the editor's own conversion flow; on already-prepared skin it
+  is a true no-op (`already_prepared:true`) that executes no command and adds no history entry.
 - Height values are read-only; no setter exists because the editor itself derives height from the
   skeleton proportions rather than storing it as an independent value.
