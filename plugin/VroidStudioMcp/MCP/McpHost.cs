@@ -314,6 +314,13 @@ public static class McpHost
             if (hasOrigin && !originAllowed)
             { WriteEmpty(response, 403); return; }
 
+            if (!Authorized(request))
+            {
+                response.Headers["WWW-Authenticate"] = "Bearer realm=\"vroid-studio-mcp\"";
+                WriteEmpty(response, 401);
+                return;
+            }
+
             if (request.HttpMethod == "OPTIONS")
             {
                 if (originAllowed)
@@ -322,13 +329,6 @@ public static class McpHost
                     response.Headers["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Authorization";
                 }
                 WriteEmpty(response, 204);
-                return;
-            }
-
-            if (!Authorized(request))
-            {
-                response.Headers["WWW-Authenticate"] = "Bearer realm=\"vroid-studio-mcp\"";
-                WriteEmpty(response, 401);
                 return;
             }
 
