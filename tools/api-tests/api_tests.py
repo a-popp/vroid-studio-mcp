@@ -1034,7 +1034,6 @@ class Harness:
                        f"{len(entry['images'][0]['layers'])} vs {count0 + 1}")
 
             # undo reverses the newest change first; redo re-applies it
-            png_modified = self.stable_png()
             self.tool_ok("undo")
             layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
             entry = next(t for t in layers if t.get("images"))
