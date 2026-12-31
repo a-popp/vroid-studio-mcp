@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# Static verification only. The plugin itself cannot compile on a hosted runner: it references
+# IL2CPP interop assemblies generated from the proprietary VRoid Studio installation (never
+# committed, never redistributable). Full compile + runtime validation is a documented local
+# gate instead — see tools/verify_local.ps1 and AGENTS.md.
+
+jobs:
+  hygiene:
+    name: Hygiene gate (secrets, Cyrillic, machine paths, JSON, large files)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Repository hygiene scan
+        run: python3 tools/check_hygiene.py --verbose
+      - name: Negative self-test (the gate must catch planted violations)
+        run: python3 tools/check_hygiene_selftest.py
+      - name: Python syntax check
+        run: python3 -m compileall -q tools/
+      - name: Shell syntax check
+        run: bash -n tools/package-release.sh
+
+  gitleaks:
+    name: Secret scan (gitleaks, defense in depth)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  vlm-labeler:
+    name: VLM labeler build (net10.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build
+        run: dotnet build tools/vlm-labeler/VroidVlmLabeler.csproj -c Release --nologo
+
+  protocol-selftest:
+    name: Harness structural checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Harness compiles and lists its suites
+        run: |
+          python3 -m py_compile tools/api-tests/api_tests.py
+          python3 tools/api-tests/api_tests.py --list
+      - name: PNG codec roundtrip self-test
+        run: python3 tools/png_codec_selftest.py

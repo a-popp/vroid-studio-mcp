@@ -392,8 +392,9 @@ each session. Layer error messages are deliberately actionable when an id goes s
 - `texture_begin_edit(group)` — convert the group to editable layers, the same conversion the
   texture editor's Edit flow performs. Clothing uses the clothing conversion; face/body skin are
   dispatched to the skin prepare flow automatically, which creates the single `Original skin` layer
-  (resolved and validated through the texture editor's own category metadata). Undoable; repeating
-  it adds a history entry without further effect. Skin returns
+  (resolved and validated through the texture editor's own category metadata). Undoable. Repeating
+  it on clothing adds a history entry without further effect; repeating it on prepared skin is a
+  true no-op (`already_prepared:true`, no history entry). Skin returns
   `{ok, target, already_prepared, transferable, group}`.
 - `texture_export(transferable, image, node, path, overwrite?, meta?)` — write one raster layer as a
   PNG (RGBA). `path` must end in `.png`; the command refuses to overwrite an existing file unless

@@ -115,6 +115,48 @@ addresses, `require_auth`/`auth_token`/`allowed_origins`, request/connection lim
 be changed from the in-app Settings dialog, section **Programmatic Control (MCP)**. The token is machine-local:
 never print it, commit it, or copy it into chat; load it programmatically when a test or client needs it.
 
+
+## Development pipeline
+
+### Hygiene gate
+
+`python3 tools/check_hygiene.py` is the canonical publication gate (stdlib only): secret-pattern
+scan, Cyrillic scan (the fork publishes English-only — no Cyrillic may enter publishable files),
+machine-local path leak scan, merge-marker detection, JSON validity, and large-file tracking.
+`tools/check_hygiene_selftest.py` plants violations and proves the gate catches them; run both.
+They must pass before every push. `tools/install-hooks.ps1` installs git hooks that enforce this:
+`pre-commit` scans staged files, `pre-push` runs the full gate plus a plugin compile (the compile
+step needs a game directory — set `GAME_DIR` in the environment or prepare `run/game`; it skips
+with a notice otherwise). PowerShell scripts in this repo are ASCII-only: without a BOM,
+PowerShell 5.1 misreads UTF-8 punctuation as cp1252, whose smart-quote bytes are string
+delimiters and break parsing.
+
+### Local verification
+
+`tools/verify_local.ps1` is the one-command full gate: hygiene, plugin build, labeler build, and —
+when the app is running — in-plugin smoke tests plus the complete external harness. Use it before
+release pushes. `tools/tcp_cmd.py` sends one command to the live raw protocol (useful for tests and
+debugging); the harness and the TCP client read the machine-local token from the plugin
+configuration themselves.
+
+### CI (GitHub Actions)
+
+`.github/workflows/ci.yml` runs on every push/PR: the hygiene gate and its self-test, Python/shell
+syntax checks, the harness PNG-codec self-test, a gitleaks scan, and the VLM labeler build.
+**The plugin itself cannot compile on hosted runners** — it references IL2CPP interop assemblies
+generated from the proprietary VRoid Studio installation, which are never committed and must not be
+redistributed. Full compile + runtime validation is therefore a documented local gate
+(`verify_local.ps1`), not a CI step. Do not commit interop assemblies or game files to enable CI
+compilation. Dependabot keeps the workflow's actions current (`.github/dependabot.yml`); the plugin
+and tools have no third-party package dependencies, so there is nothing else to monitor.
+
+### Releases
+
+Releases are assembled locally with `tools/package-release.sh` (builds the plugin, stages the DLL,
+config, i18n and labels, writes `dist/vroid-studio-mcp-<version>.zip`). The version is the single
+constant in `plugin/VroidStudioMcp/Runtime/BuildInfo.cs` — bump it there. Publish only after
+`verify_local.ps1` passes completely, including the full harness.
+
 ## Testing
 
 ### In-plugin tests

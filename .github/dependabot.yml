@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # The plugin and tools have no third-party package dependencies (the plugin's only references
+  # are the machine-local game/BepInEx assemblies), so the only ecosystem to keep current is the
+  # CI workflow's own actions.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3

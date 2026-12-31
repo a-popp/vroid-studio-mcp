@@ -1,0 +1,19 @@
+#!/bin/sh
+# Pre-push gate: full hygiene scan plus build sanity.
+python3 tools/check_hygiene.py || exit 1
+
+# Build against a prepared game directory so interop references resolve. The location is
+# machine-local configuration: set GAME_DIR in the environment or prepare run/game.
+# With neither available the compile check skips rather than guessing machine paths.
+GAME="${GAME_DIR:-}"
+if [ -z "$GAME" ] && [ -d "run/game/BepInEx/interop" ]; then
+    GAME="run/game"
+fi
+if [ -z "$GAME" ]; then
+    echo "pre-push: no game directory (set GAME_DIR or prepare run/game); skipping compile check"
+    exit 0
+fi
+dotnet build plugin/VroidStudioMcp/VroidStudioMcp.csproj -c Release -p:GameDir="$GAME" --nologo -v q > /tmp/prepush-build.log 2>&1
+rc=$?
+tail -5 /tmp/prepush-build.log
+exit $rc

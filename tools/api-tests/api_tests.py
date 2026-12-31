@@ -46,6 +46,28 @@ DEFAULT_MCP = "http://127.0.0.1:17891/mcp/"
 class Fail(Exception):
     pass
 
+def load_machine_token():
+    """Read the bearer token from the machine-local plugin configuration, when present.
+    Never printed. Search order mirrors the local dev setup: $GAME_DIR, run/game relative to
+    the repository, then the standard Steam installation path."""
+    candidates = []
+    if os.environ.get("GAME_DIR"):
+        candidates.append(os.environ["GAME_DIR"])
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "run", "game"))
+    candidates.append(os.path.join("E:\\", "Steam", "steamapps", "common", "VRoid Studio"))
+    for base in candidates:
+        cfg = os.path.join(base, "BepInEx", "config", "com.kokokoshka.vroidstudiomcp.servers.json")
+        if os.path.isfile(cfg):
+            try:
+                data = json.load(open(cfg, encoding="utf-8"))
+                token = data.get("auth_token") or data.get("authToken")
+                if token:
+                    return token
+            except (OSError, json.JSONDecodeError):
+                pass
+    return None
+
+
 
 def decode_png_rgb(data):
     """Decode the plugin's 8-bit non-interlaced RGB/RGBA PNG screenshots with stdlib only."""
@@ -989,6 +1011,11 @@ class Harness:
             self.check("export.overwrite-refused", err and "overwrite" in text, text)
             err, text = self.tool_text("texture_export", {"transferable": tr, "image": img, "node": node, "path": out + ".bmp"})
             self.check("export.png-only", err and ".png" in text, text)
+            r = json.loads(self.tool_ok("texture_export", {
+                "transferable": tr, "image": img, "node": node, "path": out, "overwrite": True}))
+            self.check("export.overwrite-ok", r.get("ok") is True, r)
+            err, text = self.tool_text("texture_begin_edit", {"group": "nonexistent-group-id"})
+            self.check("begin-edit.bad-group", err, text)
 
             # a re-export of the unmodified layer is bit-identical (data-level roundtrip stability)
             out2 = os.path.join(tmp, "layer2.png")
@@ -1061,6 +1088,24 @@ class Harness:
             post = self.stable_sha()
             self.check("set-layer.visual-toggle", pre != post)
             self.tool_ok("texture_set_layer", {"transferable": tr, "image": img, "node": top_node, "key": "visibility", "value": "true"})
+            r = json.loads(self.tool_ok("texture_set_layer", {
+                "transferable": tr, "image": img, "node": top_node, "key": "name", "value": "harness layer"}))
+            self.check("set-layer.name", r.get("ok") is True, r)
+            layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+            entry = next(t for t in layers if t.get("images"))
+            top = entry["images"][0]["layers"][-1]
+            self.check("set-layer.name-readback", top.get("name") == "harness layer", top.get("name"))
+            r = json.loads(self.tool_ok("texture_set_layer", {
+                "transferable": tr, "image": img, "node": top_node, "key": "opacity", "value": "0.5"}))
+            self.check("set-layer.opacity", r.get("ok") is True, r)
+            layers = json.loads(self.tool_ok("texture_layers", {"group": cgroup["id"]}))
+            entry = next(t for t in layers if t.get("images"))
+            op = entry["images"][0]["layers"][-1].get("opacity")
+            self.check("set-layer.opacity-readback", op is not None and abs(float(op) - 0.5) < 0.01, op)
+            r = json.loads(self.tool_ok("texture_set_layer", {
+                "transferable": tr, "image": img, "node": top_node, "key": "opacity", "value": "0.5"}))
+            self.check("set-layer.nochange-reported", r.get("changed") is False, r)
+            self.tool_ok("texture_set_layer", {"transferable": tr, "image": img, "node": top_node, "key": "opacity", "value": "1"})
             # leave the history position clean for the skin half of the suite
             for _ in range(8):
                 r = json.loads(self.tool_ok("undo"))
@@ -1088,6 +1133,22 @@ class Harness:
         after_imgs = sum(len(t.get("images", [])) for t in layers)
         self.check("skin.undo-unprepares", after_imgs == before_imgs, f"{after_imgs} vs {before_imgs}")
         self.tool_ok("redo")
+
+        # body skin takes the same prepare path
+        body = next(g for g in groups if g["type"].endswith(".BodySkin"))
+        r = json.loads(self.tool_ok("texture_begin_edit", {"group": body["id"]}, timeout=max(self.timeout, 90)))
+        self.check("skin.body-prepare", r.get("ok") is True and r.get("target") == "body", r)
+        layers = json.loads(self.tool_ok("texture_layers", {"group": body["id"]}))
+        imgs = [im for t in layers for im in t.get("images", [])]
+        self.check("skin.body-one-image", len(imgs) == 1, f"{len(imgs)} images")
+        # a repeated prepare is a true no-op: reports already_prepared and adds no history entry,
+        # so exactly one undo returns the skin to its asset-backed state
+        r = json.loads(self.tool_ok("texture_begin_edit", {"group": body["id"]}, timeout=max(self.timeout, 90)))
+        self.check("skin.body-reprepare", r.get("already_prepared") is True, r)
+        self.tool_ok("undo")
+        layers = json.loads(self.tool_ok("texture_layers", {"group": body["id"]}))
+        after_imgs = sum(len(t.get("images", [])) for t in layers)
+        self.check("skin.body-undo-unprepares", after_imgs == 0, f"{after_imgs} images")
 
         # body_height reads the editor's own view model
         r = json.loads(self.tool_ok("body_height"))
@@ -1148,11 +1209,12 @@ def main():
     if args.model is None:
         print("--model is required (a .vroid path; pass '' to skip model-dependent suites)", file=sys.stderr)
         return 2
-    if not args.token:
+    token = args.token or load_machine_token()
+    if not token:
         print("--token or VROID_MCP_TOKEN is required when the hardened server uses its default authentication", file=sys.stderr)
         return 2
 
-    h = Harness(args.tcp, args.mcp, args.model, args.timeout, args.verbose, bearer=args.token)
+    h = Harness(args.tcp, args.mcp, args.model, args.timeout, args.verbose, bearer=token)
 
     # fail fast if the endpoints are not up
     try:

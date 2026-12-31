@@ -1,5 +1,7 @@
 # vroid-studio-mcp
 
+[![CI](https://github.com/a-popp/vroid-studio-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/a-popp/vroid-studio-mcp/actions/workflows/ci.yml)
+
 ![vroid-studio-mcp promo](docs/media/promo.gif)
 
 `vroid-studio-mcp` is an adapter between the **VRoid Studio 2.14.0 / Unity 6000.0.62f1 editor** and AI agents. It lets an MCP client

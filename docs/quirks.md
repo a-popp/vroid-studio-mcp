@@ -227,8 +227,9 @@ those expected exceptions from failures during normal editing.
 - **Recolor is alpha-preserving multiply by default.** Shading and folds survive because the blend
   is multiplicative over existing pixels; `opaque_pixels` in the result tells how much real content
   was touched.
-- **Repeated begin_edit is not idempotent in history terms.** Each repeat pushes an entry with no
-  further effect (mirroring the editor); undo walking must account for the extra steps.
+- **Repeated begin_edit differs by group kind.** On clothing each repeat pushes a history entry
+  with no further effect (mirroring the editor); undo walking must account for the extra steps.
+  On already-prepared skin it is a true no-op — no command executes, no entry is added.
 - **The model updater is not a Unity object on 2.14.0.** See internal-api 6.1: batch rebuild
   suppression can never engage, and `set_params` reports `native_rebuilds_suppressed:false`
   honestly.

@@ -1,0 +1,23 @@
+# Line-ending policy: LF in the index everywhere, platform-appropriate in worktrees.
+# The index is already normalized, so this file formalizes existing behavior rather
+# than reformatting anything.
+* text=auto
+
+# Shell scripts and git hooks must keep LF even on Windows (they run under sh).
+*.sh    text eol=lf
+*.py    text eol=lf
+tools/hooks/* text eol=lf
+
+# Windows-native formats keep CRLF.
+*.ps1   text eol=crlf
+*.cfg   text eol=crlf
+
+# Binary assets.
+*.png   binary
+*.gif   binary
+*.jpg   binary
+*.jpeg  binary
+*.ico   binary
+*.zip   binary
+*.vroid binary
+*.vroidcustomitem binary
